@@ -68,15 +68,22 @@ export type Executed =
   | { readonly executed: 'ok'; readonly reader: DuckDBResultReader }
   | { readonly executed: 'failed'; readonly effect: Effect; readonly message: string };
 
-/** Runs rendered SQL with the value of each `?`, each passed with its exact type, and reads the whole result. */
-export const execute = (connection: DuckDBConnection, rendered: Rendered): Promise<Executed> =>
+/**
+ * Runs rendered SQL with the value of each `?`, each passed with its exact type, and reads the whole result.
+ * A failure is DuckDB's own, parsed into its class at the boundary.
+ */
+export const runRendered = (connection: DuckDBConnection, rendered: Rendered): Promise<DuckDBResultReader> =>
   atBoundary(
     connection.runAndReadAll(
       rendered.sql,
       rendered.params.map((bound) => driverValue(bound)),
       rendered.params.map((bound) => driverType(bound)),
     ),
-  ).then(
+  );
+
+/** Runs a rendered query, and recognizes by its class each failure a query can declare. */
+export const execute = (connection: DuckDBConnection, rendered: Rendered): Promise<Executed> =>
+  runRendered(connection, rendered).then(
     (reader): Executed => ({ executed: 'ok', reader }),
     (failure: unknown): Executed => {
       if (failure instanceof DivisionByZeroException) {

@@ -1,7 +1,8 @@
 /**
- * End to end on two real files in ~/Downloads, read in place: the schema DuckDB 2.0 infers for each parses
- * into Mallard's types with nothing lost, and a typed query over each runs live and returns what the same
- * query, written as SQL, returns. One thread, so DuckDB sums floats in the same order both times.
+ * End to end on two real files in ~/Downloads, read in place. Each file is loaded once into a table, DuckDB
+ * reading every row to type its columns; the table's schema parses into Mallard's types with nothing lost;
+ * and a typed query over the table returns what the same query, written as SQL over the table, returns. One
+ * thread, so DuckDB sums floats in the same order both times.
  *
  *   Blind-pan-cancer-data.csv: 801 samples by 20,531 genes, after a first column whose header is empty.
  *   CITE-seq WNN ALL cells with gene panel (2).csv: 144,027 cells by 88 columns.
@@ -11,19 +12,26 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { describe as suite, expect as assert, it } from 'vitest';
 import { add, divide, double, gt } from '../../src/ast/ops.ts';
-import { ascending, descending, groupBy, limit, orderBy, select, where } from '../../src/ast/relation.ts';
-import { stringLiteral } from '../../src/emit/quote.ts';
+import { ascending, descending, groupBy, limit, orderBy, select, where, type QualifiedName } from '../../src/ast/relation.ts';
+import { identifier } from '../../src/emit/quote.ts';
 import { typeSql } from '../../src/emit/type_sql.ts';
-import { describe, expect, readCsv, type Described } from '../../src/node/describe.ts';
+import { expect, type Described } from '../../src/node/describe.ts';
 import { atBoundary } from '../../src/node/engine_error.ts';
+import { loadCsv } from '../../src/node/load.ts';
 import { column } from '../../src/types/column.ts';
 import { NULL } from '../../src/types/null.ts';
-import { andThen, issuesOf, map, valuesOf, type Result } from '../../src/types/result.ts';
+import { andThen, issuesOf, itemsOf, map, valuesOf, type Result } from '../../src/types/result.ts';
 import { withEngine } from '../harness/engine.ts';
 import { outcomeOf } from '../harness/outcome.ts';
 
 const PAN_CANCER = join(homedir(), 'Downloads', 'Blind-pan-cancer-data.csv');
 const CITE_SEQ = join(homedir(), 'Downloads', 'CITE-seq WNN ALL cells with gene panel (2).csv');
+
+const PAN_CANCER_TABLE: QualifiedName = { first: 'main', rest: ['pan_cancer'] };
+const CITE_SEQ_TABLE: QualifiedName = { first: 'main', rest: ['cite_seq'] };
+
+/** A table's name as SQL writes it, each part quoted. */
+const sqlName = (name: QualifiedName): string => itemsOf(name).map(identifier).join('.');
 
 const withOneThread = <T>(use: (connection: DuckDBConnection) => Promise<T>): Promise<T> =>
   withEngine(async (connection) => {
@@ -31,9 +39,9 @@ const withOneThread = <T>(use: (connection: DuckDBConnection) => Promise<T>): Pr
     return use(connection);
   });
 
-/** What DuckDB's own DESCRIBE says of a file: each column's name and type, as DuckDB renders them, in order. */
-const describedByDuckDB = async (connection: DuckDBConnection, path: string): Promise<readonly string[]> => {
-  const reader = await atBoundary(connection.runAndReadAll(`SELECT column_name || ' ' || column_type AS line FROM (DESCRIBE SELECT * FROM read_csv(${stringLiteral(path)}))`));
+/** What DuckDB's own DESCRIBE says of a table: each column's name and type, as DuckDB renders them, in order. */
+const describedByDuckDB = async (connection: DuckDBConnection, table: QualifiedName): Promise<readonly string[]> => {
+  const reader = await atBoundary(connection.runAndReadAll(`SELECT column_name || ' ' || column_type AS line FROM (DESCRIBE ${sqlName(table)})`));
   return Object.values(reader.getColumnsObjectJS()).flat().map(String);
 };
 
@@ -52,11 +60,11 @@ const reference = async (connection: DuckDBConnection, sql: string): Promise<{ r
 };
 
 suite('the CITE-seq file', () => {
-  it('parses with nothing lost, and a grouped, ordered, limited query over it returns what DuckDB returns', async () => {
+  it('loads once with nothing lost, and a grouped, ordered, limited query over its table returns what DuckDB returns', async () => {
     const found = await withOneThread(async (connection) => {
-      const described = await describe(connection, readCsv(CITE_SEQ));
-      const cells = andThen(described, (parsed) =>
-        expect(parsed, {
+      const loaded = await loadCsv(connection, CITE_SEQ, CITE_SEQ_TABLE);
+      const cells = andThen(loaded, (described) =>
+        expect(described, {
           celltype: column('VARCHAR', 'nullable'),
           umap_1: column('DOUBLE', 'nullable'),
           umap_2: column('DOUBLE', 'nullable'),
@@ -88,13 +96,13 @@ suite('the CITE-seq file', () => {
         ),
       );
       return {
-        schema: describedByMallard(described),
-        duckdb: await describedByDuckDB(connection, CITE_SEQ),
+        schema: describedByMallard(loaded),
+        duckdb: await describedByDuckDB(connection, CITE_SEQ_TABLE),
         outcomes,
         expected: await reference(
           connection,
           `SELECT celltype, count(*) AS cells, avg(umap_1) AS umap_1, avg(umap_2) AS umap_2, max(wnn_cluster) AS clusters
-             FROM read_csv(${stringLiteral(CITE_SEQ)}) GROUP BY celltype ORDER BY cells DESC NULLS LAST, celltype ASC NULLS LAST LIMIT 5`,
+             FROM ${sqlName(CITE_SEQ_TABLE)} GROUP BY celltype ORDER BY cells DESC NULLS LAST, celltype ASC NULLS LAST LIMIT 5`,
         ),
         issues: issuesOf(query),
       };
@@ -110,11 +118,11 @@ suite('the CITE-seq file', () => {
 });
 
 suite('the pan-cancer file', () => {
-  it('parses all 20,532 columns with nothing lost, and a filtered, projected, ordered query over it returns what DuckDB returns', async () => {
+  it('loads all 20,532 columns once with nothing lost, and a filtered, projected, ordered query over its table returns what DuckDB returns', async () => {
     const found = await withOneThread(async (connection) => {
-      const described = await describe(connection, readCsv(PAN_CANCER));
-      const samples = andThen(described, (parsed) =>
-        expect(parsed, {
+      const loaded = await loadCsv(connection, PAN_CANCER, PAN_CANCER_TABLE);
+      const samples = andThen(loaded, (described) =>
+        expect(described, {
           column00000: column('VARCHAR', 'nullable'),
           gene_0: column('DOUBLE', 'nullable'),
           gene_17: column('DOUBLE', 'nullable'),
@@ -144,13 +152,13 @@ suite('the pan-cancer file', () => {
         ),
       );
       return {
-        schema: describedByMallard(described),
-        duckdb: await describedByDuckDB(connection, PAN_CANCER),
+        schema: describedByMallard(loaded),
+        duckdb: await describedByDuckDB(connection, PAN_CANCER_TABLE),
         outcomes,
         expected: await reference(
           connection,
           `SELECT column00000 AS sample, gene_17, gene_17 / (gene_0 + 1.0::DOUBLE) AS ratio, gene_20530 AS last
-             FROM read_csv(${stringLiteral(PAN_CANCER)}) WHERE gene_17 > 1.0::DOUBLE ORDER BY gene_17 DESC NULLS LAST, sample ASC NULLS LAST LIMIT 10`,
+             FROM ${sqlName(PAN_CANCER_TABLE)} WHERE gene_17 > 1.0::DOUBLE ORDER BY gene_17 DESC NULLS LAST, sample ASC NULLS LAST LIMIT 10`,
         ),
         issues: issuesOf(query),
       };

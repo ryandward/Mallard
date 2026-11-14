@@ -173,13 +173,11 @@ const boundIn = (environment: Environment, frame: LetFrame): Bound => {
   return name === undefined ? { bound: 'free' } : { bound: 'in-scope', name };
 };
 
-/** Where a source's rows come from, as SQL: a quoted table name, or `read_csv` of its path, bound as a parameter. */
+/** Where a source's rows come from, as SQL: a quoted table name, or the caller's SQL text in parentheses. */
 export const originDoc = (origin: Origin): Doc => {
   switch (origin.origin) {
     case 'table':
       return text(itemsOf(origin.name).map(identifier).join('.'));
-    case 'read-csv':
-      return concat(text('read_csv('), param(origin.path), text(')'));
     case 'unverified':
       return parens(text(origin.text.sql));
   }

@@ -51,11 +51,11 @@ export class UnverifiedSql {
   }
 }
 
-/** Where a source's rows come from: a table the database holds, a CSV file DuckDB reads, or SQL text a caller wrote. */
-export type Origin =
-  | { readonly origin: 'table'; readonly name: QualifiedName }
-  | { readonly origin: 'read-csv'; readonly path: Param<'VARCHAR'> }
-  | { readonly origin: 'unverified'; readonly text: UnverifiedSql };
+/**
+ * Where a source's rows come from: a table the database holds, or SQL text a caller wrote. No source is a
+ * file: a CSV file is loaded once into a table (`loadCsv`), and every query reads the table.
+ */
+export type Origin = { readonly origin: 'table'; readonly name: QualifiedName } | { readonly origin: 'unverified'; readonly text: UnverifiedSql };
 
 /** A source as the compiler reads it: where its rows come from, and the columns of them its relation has. */
 export interface Source {

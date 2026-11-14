@@ -1,5 +1,6 @@
 /**
- * Asks DuckDB what columns a source has, as it infers them. The source is read as a row, `SELECT "r" FROM
+ * Asks DuckDB what columns a source has: a table (a CSV file is loaded into one first, by `loadCsv`), or SQL
+ * text from `mallard/unsafe`. The source is read as a row, `SELECT "r" FROM
  * (SELECT * FROM source) AS "r" LIMIT 0`, which DuckDB types as one STRUCT whose fields are the columns, by
  * name and in order; so the client's structured types come back paired with their names, never by position
  * and never as rendered text. DuckDB reports no nullability for a query's columns, so every described
@@ -10,7 +11,6 @@ import { originDoc } from '../anf/compile.ts';
 import type { Holder, Output, Schema } from '../ast/expr.ts';
 import { sourced, type Origin, type Relation } from '../ast/relation.ts';
 import { concat, render, text } from '../emit/doc.ts';
-import { Param } from '../emit/param.ts';
 import { identifier } from '../emit/quote.ts';
 import type { Nullability } from '../types/axes.ts';
 import type { AnyColumnType } from '../types/column.ts';
@@ -65,9 +65,6 @@ export const describe = async (connection: DuckDBConnection, origin: Origin): Pr
       return columnsOf(origin, row.type);
   }
 };
-
-/** A CSV file, as DuckDB's `read_csv` reads it: its path is bound as a parameter, never written into the SQL. */
-export const readCsv = (path: string): Origin => ({ origin: 'read-csv', path: new Param('VARCHAR', path) });
 
 /** Why a declared column does not match what DuckDB inferred. */
 export type ExpectIssue =
