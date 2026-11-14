@@ -4,6 +4,8 @@
  * Do not edit.
  */
 
+import { FLOAT_CLASSES, type FloatClass } from './axes.ts';
+
 /** The logical types that take no parameters, by the name `duckdb_types()` gives each. */
 export const SCALAR_KINDS = ['BIGINT', 'BIGNUM', 'BIT', 'BLOB', 'BOOLEAN', 'DATE', 'DOUBLE', 'FLOAT', 'HUGEINT', 'INTEGER', 'INTERVAL', 'NULL', 'SMALLINT', 'TIME', 'TIME WITH TIME ZONE', 'TIMESTAMP', 'TIMESTAMP WITH TIME ZONE', 'TIMESTAMPTZ_NS', 'TIMESTAMP_MS', 'TIMESTAMP_NS', 'TIMESTAMP_S', 'TIME_NS', 'TINYINT', 'UBIGINT', 'UHUGEINT', 'UINTEGER', 'USMALLINT', 'UTINYINT', 'UUID', 'VARCHAR', 'VARIANT'] as const;
 export type ScalarKind = (typeof SCALAR_KINDS)[number];
@@ -46,6 +48,47 @@ export const SCALAR_SQL: { readonly [K in ScalarKind]: string } = {
 /** The scalar types `duckdb_types()` puts in the NUMERIC category. */
 export const NUMERIC_KINDS = ['BIGINT', 'DOUBLE', 'FLOAT', 'HUGEINT', 'INTEGER', 'SMALLINT', 'TINYINT', 'UBIGINT', 'UHUGEINT', 'UINTEGER', 'USMALLINT', 'UTINYINT'] as const;
 export type NumericKind = (typeof NUMERIC_KINDS)[number];
+
+/** The numeric types that hold IEEE floats: those `CAST('nan' AS kind)` succeeds for. */
+export const FLOAT_KINDS = ['DOUBLE', 'FLOAT'] as const;
+export type FloatKind = (typeof FLOAT_KINDS)[number];
+
+/** The IEEE classes each scalar type can take: all of them for a float type, none for the rest. */
+export type FloatClassesOf = { readonly [K in ScalarKind]: K extends FloatKind ? FloatClass : never };
+const NO_FLOAT_CLASSES: readonly never[] = [];
+export const FLOAT_CLASSES_OF: { readonly [K in ScalarKind]: readonly FloatClassesOf[K][] } = {
+  'BIGINT': NO_FLOAT_CLASSES,
+  'BIGNUM': NO_FLOAT_CLASSES,
+  'BIT': NO_FLOAT_CLASSES,
+  'BLOB': NO_FLOAT_CLASSES,
+  'BOOLEAN': NO_FLOAT_CLASSES,
+  'DATE': NO_FLOAT_CLASSES,
+  'DOUBLE': FLOAT_CLASSES,
+  'FLOAT': FLOAT_CLASSES,
+  'HUGEINT': NO_FLOAT_CLASSES,
+  'INTEGER': NO_FLOAT_CLASSES,
+  'INTERVAL': NO_FLOAT_CLASSES,
+  'NULL': NO_FLOAT_CLASSES,
+  'SMALLINT': NO_FLOAT_CLASSES,
+  'TIME': NO_FLOAT_CLASSES,
+  'TIME WITH TIME ZONE': NO_FLOAT_CLASSES,
+  'TIMESTAMP': NO_FLOAT_CLASSES,
+  'TIMESTAMP WITH TIME ZONE': NO_FLOAT_CLASSES,
+  'TIMESTAMPTZ_NS': NO_FLOAT_CLASSES,
+  'TIMESTAMP_MS': NO_FLOAT_CLASSES,
+  'TIMESTAMP_NS': NO_FLOAT_CLASSES,
+  'TIMESTAMP_S': NO_FLOAT_CLASSES,
+  'TIME_NS': NO_FLOAT_CLASSES,
+  'TINYINT': NO_FLOAT_CLASSES,
+  'UBIGINT': NO_FLOAT_CLASSES,
+  'UHUGEINT': NO_FLOAT_CLASSES,
+  'UINTEGER': NO_FLOAT_CLASSES,
+  'USMALLINT': NO_FLOAT_CLASSES,
+  'UTINYINT': NO_FLOAT_CLASSES,
+  'UUID': NO_FLOAT_CLASSES,
+  'VARCHAR': NO_FLOAT_CLASSES,
+  'VARIANT': NO_FLOAT_CLASSES,
+};
 
 /** The scalar types whose values the engine orders: `<` binds for two of the same type. */
 export const ORDERABLE_KINDS = ['BIGINT', 'BIGNUM', 'BIT', 'BLOB', 'BOOLEAN', 'DATE', 'DOUBLE', 'FLOAT', 'HUGEINT', 'INTEGER', 'INTERVAL', 'NULL', 'SMALLINT', 'TIME', 'TIME WITH TIME ZONE', 'TIMESTAMP', 'TIMESTAMP WITH TIME ZONE', 'TIMESTAMPTZ_NS', 'TIMESTAMP_MS', 'TIMESTAMP_NS', 'TIMESTAMP_S', 'TIME_NS', 'TINYINT', 'UBIGINT', 'UHUGEINT', 'UINTEGER', 'USMALLINT', 'UTINYINT', 'UUID', 'VARCHAR', 'VARIANT'] as const;

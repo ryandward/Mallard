@@ -4,7 +4,21 @@
  * derives each again and compares it with the committed file.
  */
 import { DuckDBInstance, type DuckDBConnection } from '@duckdb/node-api';
-import { AGGREGATES, ARITHMETIC, readAggregate, readOperator, readTypeCatalog, type AggregateFact, type OperatorFact, type TypeCatalog } from './catalog.ts';
+import {
+  AGGREGATES,
+  ARITHMETIC,
+  allTypeIds,
+  ask,
+  readAggregate,
+  readOperator,
+  readTypeCatalog,
+  readTypeIds,
+  sqlNameOf,
+  type AggregateFact,
+  type OperatorFact,
+  type TypeCatalog,
+  type TypeIdFact,
+} from './catalog.ts';
 import { DUCKDB_TAG, EXCEPTION_SOURCE, readExceptions, type ExceptionFact, type ExceptionsRead } from './exceptions.ts';
 
 /** `OUT_OF_RANGE` as a class name: `OutOfRange`. */
@@ -66,9 +80,11 @@ const list = (name: string, doc: string, items: readonly string[]): readonly str
   `export const ${name} = [${items.map(quoted).join(', ')}] as const;`,
 ];
 
-export const renderTypes = (catalog: TypeCatalog, orderable: readonly string[]): string =>
+export const renderTypes = (catalog: TypeCatalog, orderable: readonly string[], floats: readonly string[]): string =>
   [
     ...header(`DuckDB ${DUCKDB_TAG}'s logical types, as \`duckdb_types()\` lists them and \`typeof\` renders each scalar type.`, 'types'),
+    '',
+    "import { FLOAT_CLASSES, type FloatClass } from './axes.ts';",
     '',
     ...list('SCALAR_KINDS', 'The logical types that take no parameters, by the name `duckdb_types()` gives each.', catalog.scalars.map((scalar) => scalar.kind)),
     'export type ScalarKind = (typeof SCALAR_KINDS)[number];',
@@ -80,6 +96,16 @@ export const renderTypes = (catalog: TypeCatalog, orderable: readonly string[]):
     '',
     ...list('NUMERIC_KINDS', 'The scalar types `duckdb_types()` puts in the NUMERIC category.', catalog.scalars.filter((scalar) => scalar.category === 'NUMERIC').map((scalar) => scalar.kind)),
     'export type NumericKind = (typeof NUMERIC_KINDS)[number];',
+    '',
+    ...list('FLOAT_KINDS', "The numeric types that hold IEEE floats: those `CAST('nan' AS kind)` succeeds for.", floats),
+    'export type FloatKind = (typeof FLOAT_KINDS)[number];',
+    '',
+    '/** The IEEE classes each scalar type can take: all of them for a float type, none for the rest. */',
+    'export type FloatClassesOf = { readonly [K in ScalarKind]: K extends FloatKind ? FloatClass : never };',
+    'const NO_FLOAT_CLASSES: readonly never[] = [];',
+    'export const FLOAT_CLASSES_OF: { readonly [K in ScalarKind]: readonly FloatClassesOf[K][] } = {',
+    ...catalog.scalars.map((scalar) => `  ${quoted(scalar.kind)}: ${floats.some((kind) => kind === scalar.kind) ? 'FLOAT_CLASSES' : 'NO_FLOAT_CLASSES'},`),
+    '};',
     '',
     ...list('ORDERABLE_KINDS', 'The scalar types whose values the engine orders: `<` binds for two of the same type.', orderable),
     'export type OrderableKind = (typeof ORDERABLE_KINDS)[number];',
@@ -133,12 +159,21 @@ const renderAggregateTable = (aggregate: string, facts: readonly AggregateFact[]
   '',
 ];
 
-export const renderOperators = (operators: readonly (readonly OperatorFact[])[], aggregates: readonly (readonly AggregateFact[])[]): string =>
+export const renderOperators = (operators: readonly (readonly OperatorFact[])[], aggregates: readonly (readonly AggregateFact[])[], comparisons: readonly OperatorFact[]): string =>
   [
     ...header(
       `What DuckDB ${DUCKDB_TAG} returns for each arithmetic operator and aggregate Mallard models, by operand kind, as \`typeof\` reports it. Results that are not a scalar type, and ${EXCLUDED_OPERANDS.join(', ')} operands, are left out.`,
       'operators',
     ),
+    '',
+    '/**',
+    ' * Which kinds compare with which: the pairs the engine binds `<` for where no implicit cast can fail, which',
+    ' * are two of the same kind or two numeric kinds. Any other pair compares only after an explicit cast.',
+    ' */',
+    'export const COMPARE = {',
+    ...rowsByLeft(comparisons).map((row) => `  ${quoted(row.key)}: { ${row.values.map((fact) => `${quoted(fact.right)}: 'BOOLEAN'`).join(', ')} },`),
+    '} as const;',
+    'export type Compare = typeof COMPARE;',
     '',
     ...OPERATOR_NAMES.flatMap((entry) =>
       renderOperatorTable(
@@ -169,6 +204,18 @@ const operandKinds = (catalog: TypeCatalog): readonly string[] =>
 const scalarKindsOf = (catalog: TypeCatalog, rendered: string): readonly string[] =>
   catalog.scalars.filter((scalar) => scalar.sql === rendered).map((scalar) => scalar.kind);
 
+/** The numeric kinds that hold IEEE floats: those a NaN converts to, which `TRY_CAST` answers without failing. */
+const readFloatKinds = async (connection: DuckDBConnection, catalog: TypeCatalog): Promise<readonly string[]> => {
+  const numeric = catalog.scalars.filter((scalar) => scalar.category === 'NUMERIC');
+  const answers = await Promise.all(
+    numeric.map(async (scalar) => ({
+      kind: scalar.kind,
+      answer: await ask(connection, `SELECT CAST(TRY_CAST('nan' AS ${sqlNameOf(scalar.kind)}) IS NOT NULL AS VARCHAR) AS answer`),
+    })),
+  );
+  return answers.filter(({ answer }) => answer.answer === 'value' && answer.text === 'true').map(({ kind }) => kind);
+};
+
 export const typesModule = (): Promise<string> =>
   withEngine(async (connection) => {
     const catalog = await readTypeCatalog(connection);
@@ -177,8 +224,13 @@ export const typesModule = (): Promise<string> =>
     return renderTypes(
       catalog,
       kinds.filter((kind) => ordered.some((fact) => fact.left === kind && fact.right === kind)),
+      await readFloatKinds(connection, catalog),
     );
   });
+
+/** Kinds that compare without an implicit cast that can fail: every kind but the `NULL` type and `VARIANT`. */
+const comparableKinds = (catalog: TypeCatalog): readonly string[] =>
+  catalog.scalars.map((scalar) => scalar.kind).filter((kind) => kind !== 'NULL' && kind !== 'VARIANT');
 
 export const operatorsModule = (): Promise<string> =>
   withEngine(async (connection) => {
@@ -186,9 +238,57 @@ export const operatorsModule = (): Promise<string> =>
     const kinds = operandKinds(catalog);
     const operators = await Promise.all(ARITHMETIC.map((operator) => readOperator(connection, operator, kinds)));
     const aggregates = await Promise.all(AGGREGATES.map((aggregate) => readAggregate(connection, aggregate, kinds)));
+    const numeric = catalog.scalars.filter((scalar) => scalar.category === 'NUMERIC').map((scalar) => scalar.kind);
+    const isNumeric = (kind: string): boolean => numeric.some((name) => name === kind);
+    const ordered = await readOperator(connection, '<', comparableKinds(catalog));
     return renderOperators(
       operators.map((facts) => facts.flatMap((fact) => scalarKindsOf(catalog, fact.result).map((result) => ({ ...fact, result })))),
       aggregates.map((facts) => facts.flatMap((fact) => scalarKindsOf(catalog, fact.result).map((result) => ({ ...fact, result })))),
+      ordered.filter((fact) => fact.left === fact.right || (isNumeric(fact.left) && isNumeric(fact.right))),
+    );
+  });
+
+/** One type of each constructed logical type, to ask the engine which type id the client reports for it. */
+const CONSTRUCTED_SAMPLES = ['DECIMAL(4,1)', 'INTEGER[]', 'INTEGER[2]', 'STRUCT(a INTEGER)', 'MAP(INTEGER, INTEGER)', 'UNION(a INTEGER)', "ENUM('a')", 'GEOMETRY', 'TUPLE(INTEGER)'] as const;
+
+export const renderTypeIds = (catalog: TypeCatalog, scalarIds: readonly TypeIdFact[], constructedIds: readonly TypeIdFact[], ids: readonly string[]): string => {
+  const kindOf = (fact: TypeIdFact): readonly string[] => catalog.scalars.filter((scalar) => sqlNameOf(scalar.kind) === fact.sql).map((scalar) => scalar.kind);
+  const scalars = scalarIds.flatMap((fact) => kindOf(fact).map((kind) => ({ id: fact.id, kind })));
+  const constructed = [...new Set(constructedIds.map((fact) => fact.id))].filter((id) => !scalars.some((scalar) => scalar.id === id));
+  const unreached = ids.filter((id) => !scalars.some((scalar) => scalar.id === id) && !constructed.some((other) => other === id));
+  return [
+    ...header(`What each type id node-api reports names, as DuckDB ${DUCKDB_TAG} reports a column of each type.`, 'type-ids'),
+    '',
+    "import { DuckDBTypeId } from '@duckdb/node-api';",
+    "import type { ScalarKind } from '../types/catalog.generated.ts';",
+    '',
+    '/** A scalar type; a type built from parameters or children; or an id the engine never reports for a column. */',
+    'export type TypeIdMeaning =',
+    "  | { readonly id: 'scalar'; readonly kind: ScalarKind }",
+    "  | { readonly id: 'constructed' }",
+    "  | { readonly id: 'not-a-column' };",
+    '',
+    'export const meaningOf = (id: DuckDBTypeId): TypeIdMeaning => {',
+    '  switch (id) {',
+    ...scalars.flatMap((scalar) => [`    case DuckDBTypeId.${scalar.id}:`, `      return { id: 'scalar', kind: ${quoted(scalar.kind)} };`]),
+    ...constructed.map((id) => `    case DuckDBTypeId.${id}:`),
+    "      return { id: 'constructed' };",
+    ...unreached.map((id) => `    case DuckDBTypeId.${id}:`),
+    "      return { id: 'not-a-column' };",
+    '  }',
+    '};',
+    '',
+  ].join('\n');
+};
+
+export const typeIdsModule = (): Promise<string> =>
+  withEngine(async (connection) => {
+    const catalog = await readTypeCatalog(connection);
+    return renderTypeIds(
+      catalog,
+      await readTypeIds(connection, catalog.scalars.map((scalar) => sqlNameOf(scalar.kind))),
+      await readTypeIds(connection, CONSTRUCTED_SAMPLES),
+      allTypeIds(),
     );
   });
 
@@ -197,4 +297,5 @@ export const MODULES: readonly { readonly name: string; readonly path: string; r
   { name: 'exceptions', path: 'src/node/exceptions.generated.ts', derive: () => Promise.resolve(exceptionsModule(readExceptions())) },
   { name: 'types', path: 'src/types/catalog.generated.ts', derive: typesModule },
   { name: 'operators', path: 'src/ast/operators.generated.ts', derive: operatorsModule },
+  { name: 'type-ids', path: 'src/node/type_ids.generated.ts', derive: typeIdsModule },
 ];
