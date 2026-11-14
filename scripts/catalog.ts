@@ -4,6 +4,7 @@
  * aggregate returns. `generate.ts` prints these as TypeScript; `test/generated.test.ts` reads them again and
  * compares them with what is committed, so a different engine fails the tests instead of drifting.
  */
+import * as nodeApi from '@duckdb/node-api';
 import { DuckDBTypeId, type DuckDBConnection, type DuckDBResultReader } from '@duckdb/node-api';
 import { BinderException } from '../src/node/exceptions.generated.ts';
 import { atBoundary } from '../src/node/engine_error.ts';
@@ -160,10 +161,11 @@ export const readOperator = async (connection: DuckDBConnection, operator: strin
   });
 };
 
-/** A driver type id, by its member name in node-api's `DuckDBTypeId`, and a type the engine reports with it. */
+/** A driver type id, by its member name in node-api's `DuckDBTypeId`, a type the engine reports with it, and the class the client describes it with. */
 export interface TypeIdFact {
   readonly sql: string;
   readonly id: string;
+  readonly className: string;
 }
 
 /** The members of node-api's `DuckDBTypeId` whose value is `typeId`, by name (a numeric enum also maps each value back to its name). */
@@ -173,11 +175,22 @@ const idNames = (typeId: number): readonly string[] =>
 /** The type id the client reports for a column of each type, by asking the engine for a NULL of it. */
 export const readTypeIds = async (connection: DuckDBConnection, sqls: readonly string[]): Promise<readonly TypeIdFact[]> => {
   const readers = await Promise.all(sqls.map(async (sql) => ({ sql, reader: await atBoundary(connection.runAndReadAll(`SELECT CAST(NULL AS ${sql}) AS answer`)) })));
-  return readers.flatMap(({ sql, reader }) => reader.columnTypes().flatMap((type) => idNames(type.typeId).map((id) => ({ sql, id }))));
+  return readers.flatMap(({ sql, reader }) => reader.columnTypes().flatMap((type) => idNames(type.typeId).map((id) => ({ sql, id, className: type.constructor.name }))));
 };
 
 /** Every member name of node-api's `DuckDBTypeId`. */
 export const allTypeIds = (): readonly string[] => Object.keys(DuckDBTypeId).filter((name) => !/^[0-9]+$/u.test(name));
+
+/**
+ * The type ids node-api has a class without parameters for, by name, with the class: each such class
+ * exports a static `instance`, a type whose `typeId` says which id it describes.
+ */
+export const instanceClasses = (): readonly { readonly id: string; readonly className: string }[] =>
+  Object.entries(nodeApi).flatMap(([className, exported]) =>
+    typeof exported === 'function' && 'instance' in exported && exported.instance instanceof nodeApi.BaseDuckDBType
+      ? idNames(exported.instance.typeId).map((id) => ({ id, className }))
+      : [],
+  );
 
 /** The aggregates Mallard models in phase 1. */
 export const AGGREGATES = ['sum', 'avg', 'min', 'max'] as const;

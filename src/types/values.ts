@@ -5,7 +5,7 @@
  * engine adds without a parser here fails to compile.
  */
 import type { ScalarKind } from './catalog.generated.ts';
-import type { Instant, Raw, RawShape, TimeUnit, TimeZone } from './raw.ts';
+import type { Instant, Raw, RawShape, TimeUnit, TimeZone, VariantType } from './raw.ts';
 import { failed, ok, type Result } from './result.ts';
 
 /** A DECIMAL value: `unscaled / 10^scale`, exactly. */
@@ -47,9 +47,10 @@ export interface Interval {
   readonly micros: bigint;
 }
 
-/** A VARIANT value, as the driver handed it: its type travels with each value, so it is parsed when read. */
+/** A VARIANT value, as the driver handed it, with the type that travels with it; it is parsed when read. */
 export interface Variant {
   readonly variant: Raw;
+  readonly type: VariantType;
 }
 
 /** What each scalar type's non-NULL values parse to. The `NULL` type has none. */
@@ -155,7 +156,7 @@ export const SCALAR_PARSERS: { readonly [K in ScalarKind]: Parser<ScalarValues[K
   UTINYINT: numbers('UTINYINT'),
   UUID: (raw) => (raw.raw === 'uuid' ? ok(raw.text) : shape('UUID', raw)),
   VARCHAR: (raw) => (raw.raw === 'string' ? ok(raw.value) : shape('VARCHAR', raw)),
-  VARIANT: (raw) => (raw.raw === 'variant' ? ok({ variant: raw.value }) : shape('VARIANT', raw)),
+  VARIANT: (raw) => (raw.raw === 'variant' ? ok({ variant: raw.value, type: raw.type }) : shape('VARIANT', raw)),
 };
 
 /** A parser that also takes SQL NULL, as `NULL`. */

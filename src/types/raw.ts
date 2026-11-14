@@ -4,6 +4,7 @@
  * parsers in `parse.ts` turn them into Mallard's values. The temporal types' infinities are cases of their
  * own, never sentinel numbers.
  */
+import type { DuckType } from './duck_type.ts';
 
 /** A point in time or a date: finite, or one of DuckDB's two infinities. */
 export type Instant<T> = { readonly instant: 'finite'; readonly value: T } | { readonly instant: 'infinity' } | { readonly instant: '-infinity' };
@@ -13,6 +14,12 @@ export type TimeUnit = 's' | 'ms' | 'us' | 'ns';
 
 /** A `TIMESTAMP WITH TIME ZONE` counts from the epoch in UTC; a plain `TIMESTAMP` names a wall-clock time in no zone. */
 export type TimeZone = 'utc' | 'none';
+
+/** The type a VARIANT value carries with it: as the driver reported it, or none, or one the adapter could not read. */
+export type VariantType =
+  | { readonly variant: 'typed'; readonly type: DuckType }
+  | { readonly variant: 'untyped' }
+  | { readonly variant: 'unreadable'; readonly reason: string };
 
 export type Raw =
   | { readonly raw: 'null' }
@@ -36,7 +43,7 @@ export type Raw =
   | { readonly raw: 'tuple'; readonly items: readonly Raw[] }
   | { readonly raw: 'map'; readonly entries: readonly { readonly key: Raw; readonly value: Raw }[] }
   | { readonly raw: 'union'; readonly tag: string; readonly value: Raw }
-  | { readonly raw: 'variant'; readonly value: Raw }
+  | { readonly raw: 'variant'; readonly value: Raw; readonly type: VariantType }
   | { readonly raw: 'geometry'; readonly wkb: Uint8Array };
 
 export type RawShape = Raw['raw'];

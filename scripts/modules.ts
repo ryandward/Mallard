@@ -7,8 +7,8 @@ import { DuckDBInstance, type DuckDBConnection } from '@duckdb/node-api';
 import {
   AGGREGATES,
   ARITHMETIC,
-  allTypeIds,
   ask,
+  instanceClasses,
   readAggregate,
   readOperator,
   readTypeCatalog,
@@ -251,30 +251,35 @@ export const operatorsModule = (): Promise<string> =>
 /** One type of each constructed logical type, to ask the engine which type id the client reports for it. */
 const CONSTRUCTED_SAMPLES = ['DECIMAL(4,1)', 'INTEGER[]', 'INTEGER[2]', 'STRUCT(a INTEGER)', 'MAP(INTEGER, INTEGER)', 'UNION(a INTEGER)', "ENUM('a')", 'GEOMETRY', 'TUPLE(INTEGER)'] as const;
 
-export const renderTypeIds = (catalog: TypeCatalog, scalarIds: readonly TypeIdFact[], constructedIds: readonly TypeIdFact[], ids: readonly string[]): string => {
+export const renderTypeIds = (
+  catalog: TypeCatalog,
+  scalarIds: readonly TypeIdFact[],
+  constructedIds: readonly TypeIdFact[],
+  classes: readonly { readonly id: string; readonly className: string }[],
+): string => {
   const kindOf = (fact: TypeIdFact): readonly string[] => catalog.scalars.filter((scalar) => sqlNameOf(scalar.kind) === fact.sql).map((scalar) => scalar.kind);
   const scalars = scalarIds.flatMap((fact) => kindOf(fact).map((kind) => ({ id: fact.id, kind })));
-  const constructed = [...new Set(constructedIds.map((fact) => fact.id))].filter((id) => !scalars.some((scalar) => scalar.id === id));
-  const unreached = ids.filter((id) => !scalars.some((scalar) => scalar.id === id) && !constructed.some((other) => other === id));
+  const isScalar = (id: string): boolean => scalars.some((scalar) => scalar.id === id);
+  const constructed = [...new Map(constructedIds.filter((fact) => !isScalar(fact.id)).map((fact) => [fact.id, fact])).values()];
+  const isConstructed = (id: string): boolean => constructed.some((fact) => fact.id === id);
+  const others = classes.filter((entry) => !isScalar(entry.id) && !isConstructed(entry.id));
   return [
-    ...header(`What each type id node-api reports names, as DuckDB ${DUCKDB_TAG} reports a column of each type.`, 'type-ids'),
+    ...header(`What the type node-api reports for a column is, as DuckDB ${DUCKDB_TAG} reports a column of each type.`, 'type-ids'),
     '',
-    "import { DuckDBTypeId } from '@duckdb/node-api';",
+    `import { DuckDBTypeId, type DuckDBType, ${constructed.map((fact) => `type ${fact.className}`).join(', ')} } from '@duckdb/node-api';`,
     "import type { ScalarKind } from '../types/catalog.generated.ts';",
     '',
-    '/** A scalar type; a type built from parameters or children; or an id the engine never reports for a column. */',
+    '/** A scalar type; a type built from parameters or children, as the class that describes it; or a type no column has. */',
     'export type TypeIdMeaning =',
     "  | { readonly id: 'scalar'; readonly kind: ScalarKind }",
-    "  | { readonly id: 'constructed' }",
-    "  | { readonly id: 'not-a-column' };",
+    ...constructed.map((fact) => `  | { readonly id: ${quoted(fact.id)}; readonly type: ${fact.className} }`),
+    "  | { readonly id: 'not-a-column'; readonly name: string };",
     '',
-    'export const meaningOf = (id: DuckDBTypeId): TypeIdMeaning => {',
-    '  switch (id) {',
+    'export const meaningOf = (type: DuckDBType): TypeIdMeaning => {',
+    '  switch (type.typeId) {',
     ...scalars.flatMap((scalar) => [`    case DuckDBTypeId.${scalar.id}:`, `      return { id: 'scalar', kind: ${quoted(scalar.kind)} };`]),
-    ...constructed.map((id) => `    case DuckDBTypeId.${id}:`),
-    "      return { id: 'constructed' };",
-    ...unreached.map((id) => `    case DuckDBTypeId.${id}:`),
-    "      return { id: 'not-a-column' };",
+    ...constructed.flatMap((fact) => [`    case DuckDBTypeId.${fact.id}:`, `      return { id: ${quoted(fact.id)}, type };`]),
+    ...others.flatMap((entry) => [`    case DuckDBTypeId.${entry.id}:`, `      return { id: 'not-a-column', name: ${quoted(entry.id)} };`]),
     '  }',
     '};',
     '',
@@ -288,7 +293,7 @@ export const typeIdsModule = (): Promise<string> =>
       catalog,
       await readTypeIds(connection, catalog.scalars.map((scalar) => sqlNameOf(scalar.kind))),
       await readTypeIds(connection, CONSTRUCTED_SAMPLES),
-      allTypeIds(),
+      instanceClasses(),
     );
   });
 
