@@ -142,7 +142,16 @@ arithmetic reports failures instead: integer and DECIMAL overflow raise `Out of 
 raise `Division by zero`, a failed `CAST` raises `Conversion`, and a scalar subquery of more than one row
 raises a cardinality error. Each is an **effect** an expression carries; running a query whose expressions
 carry effects can fail with exactly those causes, each recognized from the engine's exception type and
-returned as a value. Any other engine failure propagates.
+returned as a value. An effect the query did not declare is a broken contract (section 7), and any other
+engine failure propagates.
+
+A filter's and an ordering's effects are exact. A projection's are over-approximated: TypeScript infers a
+projection's schema from the record the caller writes (reverse mapping), but cannot infer its effects in the
+same pass, so `select` and `groupBy` declare every effect unless the caller states them.
+
+`BIGNUM`, `"NULL"` and `VARIANT` are not operands of arithmetic or comparison. DuckDB casts them implicitly in
+ways that fail at run time (`'nan'::FLOAT + BIGNUM` raises a Conversion error), so the generated operator
+tables leave them out.
 
 ### 3.5 Levels and owners
 
@@ -164,10 +173,10 @@ constructors are not exported, so only Mallard makes them. Every type parameter 
 runtime value agrees with it, so instantiations are not interchangeable.
 
 - `Expr<C, L, O, E>`: a scalar expression.
-- `Relation<S, Free>`: something rows are read from: a table, a table function (`read_csv`), a CTE binder, a
-  query used as a subquery. `Free` is the set of CTE binders it refers to and does not bind.
-- `Query<S, Free, Order>`: a relational expression with schema `S`, which is also a relation. `Order` is
-  `'unordered'` or `'ordered'`.
+- `Relation<S, Free>`: something rows are read from: a table, a CSV file (`read_csv`), a CTE reference, or
+  text from `mallard/unsafe`. `Free` is the set of CTE binders it refers to and does not bind.
+- `Query<S, Free, Order, E>`: a relational expression with schema `S` and effects `E`, which is also a
+  relation. `Order` is `'unordered'`, `'ordered'` or `'limited'` (the first rows of an order).
 
 ### 4.1 Lexical scope
 
@@ -175,40 +184,52 @@ runtime value agrees with it, so instantiations are not interchangeable.
   Inside, `O` is rigid, so an expression owned by another scope does not type-check.
 - **Groups.** A grouping's projection is a callback generic in the group, `<G>(g) => …`; its keys and
   aggregates are owned by `G`, so a key cannot move to another grouping or into a row projection.
-- **CTEs.** `letCte(binder, definition, body, { materialization })` binds a fresh symbol the caller creates
+- **CTEs.** `letCte(binder, definition, body, materialization)` binds a symbol the caller creates
   (`const means = Symbol('means')`), whose type is unique. The body receives a relation whose `Free` is that
   symbol; `letCte` removes it from the body's free set. `compile` accepts only a query with no free binders,
   so a CTE reference used outside its body does not type-check. Materialization is `auto` (no hint),
   `materialized` or `not-materialized`.
+- **CTE identity.** A reference holds the frame its own `letCte` call made, not the symbol. A nested `letCte`
+  that reuses the symbol therefore does not capture an outer reference, and a reference carried out of its
+  body (which the types cannot see when the symbol is reused) is free wherever it is read.
 - **Validation pass.** TypeScript's checks can be evaded by code that widens a type or by plain JavaScript, so
-  the compiler checks every owner token and binder against the lexical environment it reaches and refuses,
-  as a named failure, a reference that escapes its query, a group key in another grouping, and a CTE
-  reference outside its body. A query assembled any other way is refused the same way.
+  the compiler checks every owner token against the scope it reaches and every CTE reference against the
+  frames around it. It refuses, each as a named issue: a column of another row scope, a group key or
+  aggregate of another grouping, a row column in a grouped projection outside an aggregate, an aggregate
+  outside a grouping, two output names DuckDB would read as one, and a CTE reference outside its body.
 
 ### 4.2 Ordering
 
-Ordering is part of a query's type. `orderBy` makes an `ordered` query; `limit` requires one, and is emitted in
-the same SELECT as its `ORDER BY`. A projection or filter over an ordered query is `unordered`, because SQL
-does not carry a subquery's order outward; Mallard never emits an `ORDER BY` that a later step discards. Every
+Ordering is part of a query's type. `orderBy` makes an `ordered` query; `limit` requires one and makes a
+`limited` one, and the limit is written into the ordered step's own plan, so it is always emitted in the same
+SELECT as its `ORDER BY`. A projection or filter takes only an `unordered` query, because SQL does not carry
+a subquery's order outward; a caller drops an order by saying so (`unordered`), which keeps the first rows of
+a limited query as a set of their own. Mallard never emits an `ORDER BY` that a later step discards. Every
 ordering key states its direction and its NULL placement; nothing depends on `default_order` or
-`default_null_order`. A row number takes its ordering explicitly, so it never emits `OVER ()`; a
-whole-partition window over an ordering emits `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`
-(DuckDB's default frame for an ordered window is cumulative).
+`default_null_order`.
+
+Windows arrive in phase 2 under the same rule: a row number takes its ordering explicitly, so it never emits
+`OVER ()`, and a whole-partition window over an ordering emits
+`ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` (DuckDB's default frame for an ordered window is
+cumulative).
 
 ## 5. Emission
 
-- SQL is an immutable **document tree**: text leaves, concatenations, and parameter references. Rendering
-  walks the tree once; nothing concatenates growing arrays.
-- **Parameters**: every value becomes a typed parameter (`$p1`, …, numbered by first occurrence in the
-  document). A parameter is an object; the same object used twice is one binding, so composition cannot create
-  unused or mismatched placeholders. Each binding carries its DuckDB type, which is passed to the driver.
+- SQL is an immutable **document tree**: text leaves, concatenations, joined lists and parameters. Building
+  a query composes documents without copying them, and rendering walks the tree once with `map`, `join` and
+  `flatMap`; nothing copies a growing accumulator.
+- **Parameters**: every value becomes a typed parameter, written `?`. Rendering lists each parameter's value
+  at the point of the walk that writes its `?`, so the text and its values come from one walk and cannot
+  disagree; DuckDB 2.0 binds `?` in text order (through CTEs, subqueries, `read_csv(?)` and `LIMIT ?`) and
+  refuses a statement given a value too few or too many. Numbered names (`$p1`) would need a running count,
+  which only a copying fold provides under the rules above. Each value is passed with its DuckDB type.
 - **Parentheses**: every compound operand is parenthesized, so no expression depends on DuckDB 2.0's operator
   precedence (`src/parser/peg/grammar/statements/expression.gram`).
 - **Quoting**: every identifier is quoted (`"` doubled), including struct field names and union tags inside
   type syntax; every string literal is single-quoted (`'` doubled). Types render in DuckDB's own syntax
   (`STRUCT("a""b" INTEGER)`, `ENUM('x', 'y''z')`, `INTEGER[3]`, `"NULL"`).
-- **Names**: the compiler names every relation it binds (`r0`, `r1`, …) by its position in the A-normal form;
-  user code never chooses a SQL name, so names cannot collide.
+- **Names**: the compiler names every relation it binds (`r0`, `r1`, …) in the order it binds them; user code
+  never chooses a SQL name, so names cannot collide.
 
 ## 6. Compilation to A-normal form
 
@@ -216,74 +237,89 @@ whole-partition window over an ordering emits `ROWS BETWEEN UNBOUNDED PRECEDING 
 statement:
 
 ```sql
-WITH "r0" AS (SELECT … FROM read_csv($p1)),
-     "r1" AS (SELECT … FROM "r0" WHERE …)
-SELECT … FROM "r1" ORDER BY … LIMIT $p2
+WITH "r0" AS (SELECT … FROM read_csv(?) AS "t"),
+     "r1" AS (SELECT * FROM "r0" AS "t" WHERE …)
+SELECT * FROM "r1" AS "t" ORDER BY … LIMIT ?
 ```
 
 The last step is the statement body, never a CTE, so its order is the result's order. A `letCte` binding
-appears once, where it is bound, with its materialization. Compilation returns the document, the bindings and
-the result contract, or the scope failures the validation pass found.
+appears once, where it is bound, with its materialization. Compilation returns the document, the result
+contract (the output columns) and the effects, or every scope issue the validation pass found.
 
 ## 7. Results
 
-Running a compiled query returns a value:
+Running a compiled query returns a value, `Ran`:
 
-- `failed`: an effect the query carries, recognized from the engine's exception (`overflow`,
+- `ok`: the result.
+- `failed`: an effect the query declares, recognized from the engine's exception class (`overflow`,
   `division-by-zero`, `cast`, `cardinality`), with the engine's message.
-- `ran`: the result.
+- `broke-contract`: the result's columns are not the query's, or the engine raised an effect the query did
+  not declare. Each issue is named.
 
-The result's schema is checked first, as a contract: the column names, their order and their DuckDB types must
-be exactly the query's. A mismatch is a named failure. A column is then read by its key in the projection:
-`result.column('n')` parses that column with the column's own parser and returns its values, or a named
-failure (a NULL where the column is not-null, a value of the wrong shape). Composite values are read by field
-the same way.
+Any other engine failure propagates. The result's schema is checked first, as a contract: the column names,
+their order and their DuckDB types must be exactly the query's, compared in the form DuckDB reports (the
+engine says nothing about whether a child can be NULL, so children compare as nullable). A column is then read
+by its key in the projection: `result.column('n')` parses that column with the column's own parser and
+returns its values, or a named failure with the count of values that failed and the first of them (a NULL
+where the column is not-null, a value of the wrong shape).
 
 Phase 2 adds Arrow: the same contract checks an Arrow schema (field names, types, dimensions, child types,
 nested validity) and reads its batches, keeping validity apart from IEEE values.
 
 ## 8. Schemas from outside
 
-A schema DuckDB infers (`DESCRIBE`, a result's column types) is parsed from the driver's structured types,
-never from rendered strings, into a **parsed schema**: the columns in DuckDB's order, each with its exact
-DuckType and nullability. Nothing is dropped: every name, width, parameter and child survives. A caller then
-states the columns it needs, `expect(parsed, { celltype: column(VARCHAR, 'nullable') })`, which returns a
-typed relation or a named mismatch for each column that is missing or differs. Runtime column names never
+`describe(connection, origin)` asks DuckDB for the row type of a source (`readCsv(path)`, or text from
+`mallard/unsafe`) and parses it from the driver's structured types, never from rendered strings, into a
+**described schema**: the columns in DuckDB's order, each with its exact DuckType. Nothing is dropped: every
+name, width, parameter and child survives. DuckDB reports no nullability for a query's columns, so every
+described column is nullable. A caller then states the columns it needs,
+`expect(described, { celltype: column('VARCHAR', 'nullable') })`, which returns a typed relation, or a named
+issue for each column that is missing, has another type, or is declared not-null. Runtime column names never
 become a static schema by annotation alone.
 
 A schema of 20,000 columns stays workable: schema types are mapped types over the caller's record, never
-recursive tuples, and a test compiles a 20,000-column schema and a query over it.
+recursive tuples. A test compiles the pan-cancer file's 20,532-column schema, declared statically, and a
+query over it in seconds, and the same schema still refuses a column it does not have.
 
 ## 9. Raw SQL
 
-Raw SQL enters only through `mallard/unsafe`: `unverified(sql, reason)` returns an `Unverified` query handle,
-which records the reason and carries no schema. Running it returns rows only as a parsed schema and dynamic
-values; a caller who wants types states them with `expect`, as for any outside schema. Nothing in the core
-accepts SQL text.
+Raw SQL enters only through `mallard/unsafe`: `unverified(sql, reason)` returns a source whose text is an
+`UnverifiedSql`, a nominal class (`#private`) of which `mallard` exports no value, so no object written
+elsewhere passes for one. The source carries no schema: a caller describes it and states its columns with
+`expect`, as for any outside source. Nothing in the core accepts SQL text.
 
 ## 10. Module layout
 
 | Module | Holds |
 |---|---|
 | `src/types/` | DuckType descriptors and constructors, the generated type catalog, SQL NULL, nullability, float classes, effects, levels, values and their parsers, column types and schemas |
-| `src/emit/` | the document tree, quoting, type rendering, parameters and bindings |
+| `src/emit/` | the document tree and its rendering, quoting, type rendering, parameters |
 | `src/ast/` | the opaque handles, expression and relation nodes, operators and aggregates, generated operator tables, `letCte` |
 | `src/anf/` | lowering to A-normal form and the scope-validation pass |
 | `src/arrow/` | Arrow schema contracts (phase 2) |
-| `src/node/` | the `@duckdb/node-api` adapter: driver types to DuckType, driver values to raw values, running a compiled query, recognizing engine failures |
+| `src/node/` | the `@duckdb/node-api` adapter: driver types to DuckType, driver values to raw values, describing a source, running a compiled query, recognizing engine failures by their generated exception classes |
 | `src/index.ts` | the public entry, `mallard` |
 | `src/unsafe.ts` | the raw-SQL entry, `mallard/unsafe` |
 | `scripts/` | generators that read the engine or DuckDB's source and print modules |
-| `test/` | live tests against in-memory DuckDB 2.0, negative type tests, generator drift tests |
+| `test/` | live tests against in-memory DuckDB 2.0, negative type tests, the wide-schema test, generator drift tests |
+| `test/e2e/` | the CSV files, end to end (`npm run test:e2e`) |
+
+Four modules are generated, and each is printed by `scripts/generate.ts` and checked by the drift test:
+`src/node/exceptions.generated.ts` (DuckDB's exception types, from `exception.cpp`),
+`src/types/catalog.generated.ts` (scalar kinds, float kinds, orderable and constructed kinds),
+`src/ast/operators.generated.ts` (arithmetic, comparison and aggregate result kinds, asked of the engine) and
+`src/node/type_ids.generated.ts` (what each client type id means).
 
 ## 11. Tests
 
 - **Live**: every construct is run against an in-memory DuckDB 2.0 and its result compared with the engine's
-  own answer, including the CSV files: the inferred schema parses with nothing lost, and a typed query over
-  each runs.
+  own answer.
+- **End to end** (`test/e2e/`, read in place from `~/Downloads`): for each CSV file, the schema DuckDB infers
+  parses into Mallard's types and renders back to exactly what DuckDB's `DESCRIBE` prints, and a typed query
+  returns what the same query written as SQL returns.
 - **Negative type tests**: a source string is compiled with the TypeScript compiler API against the library
   and the expected diagnostic is asserted. No test switches the compiler off.
-- **Drift**: each generated module is regenerated from the engine and compared.
+- **Drift**: each generated module is regenerated from the engine and DuckDB's source, and compared.
 
 ## 12. Phases
 
