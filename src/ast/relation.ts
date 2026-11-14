@@ -164,7 +164,12 @@ const listed = <L extends Level, O, E extends Effect>(projection: Exprs<L, O, E>
 
 const projectionEffects = <L extends Level, O, E extends Effect>(projection: Exprs<L, O, E>): readonly E[] => Object.values(projection).flatMap((expr) => expr.effects);
 
-export const select = <S extends Schema, F extends symbol, E extends Effect, R extends Schema, EP extends Effect>(
+/**
+ * A projection's effects are not tracked statically: TypeScript infers a projection's schema from the object
+ * the callback returns by reverse mapping, which recovers the schema and nothing else, so `EP` falls back to
+ * every effect. The query's runtime list of effects, which decides what `run` recognizes, is exact.
+ */
+export const select = <S extends Schema, F extends symbol, E extends Effect = never, R extends Schema = Schema, EP extends Effect = Effect>(
   from: Readable<S, F, E>,
   project: <O extends Owner>(columns: Columns<S, O>) => RowProjection<R, O, EP>,
 ): Query<R, F, 'unordered', E | EP> => {
@@ -176,7 +181,7 @@ export const select = <S extends Schema, F extends symbol, E extends Effect, R e
 /** A condition on a row: a BOOLEAN, at most row level. */
 export type Predicate<O, N extends Nullability, E extends Effect> = ScalarExpr<'BOOLEAN', N, 'const' | 'row', O, E>;
 
-export const where = <S extends Schema, F extends symbol, E extends Effect, N extends Nullability, EP extends Effect>(
+export const where = <S extends Schema, F extends symbol, E extends Effect = never, N extends Nullability = Nullability, EP extends Effect = never>(
   from: Readable<S, F, E>,
   predicate: <O extends Owner>(columns: Columns<S, O>) => Predicate<O, N, EP>,
 ): Query<S, F, 'unordered', E | EP> => {
@@ -226,7 +231,8 @@ const contextOf = <S extends Schema, K extends Schema, EK extends Effect>(output
   max: (argument) => new Expr(aggregate(group, 'max', argument.node), column(MAX[argument.column.type.kind], 'nullable'), 'group', [group], argument.effects),
 });
 
-export const groupBy = <S extends Schema, F extends symbol, E extends Effect, K extends Schema, EK extends Effect, R extends Schema, EP extends Effect>(
+/** As with `select`, the keys' and the projection's effects fall back to every effect statically; the runtime list is exact. */
+export const groupBy = <S extends Schema, F extends symbol, E extends Effect = never, K extends Schema = Schema, EK extends Effect = Effect, R extends Schema = Schema, EP extends Effect = Effect>(
   from: Readable<S, F, E>,
   keys: <O extends Owner>(columns: Columns<S, O>) => Keys<K, O, EK>,
   project: <O extends Owner, G extends Owner>(group: GroupContext<S, K, O, G>) => GroupProjection<R, G, EP>,
@@ -271,7 +277,7 @@ export const ascending = <C extends AnyColumnType, O, E extends Effect>(expr: Ex
 export const descending = <C extends AnyColumnType, O, E extends Effect>(expr: Expr<C, 'const' | 'row', O, E>, nulls: Nulls): OrderKey<O, E> =>
   new OrderKey({ node: expr.node, direction: 'DESC', nulls: NULLS[nulls] }, expr.owners, expr.effects);
 
-export const orderBy = <S extends Schema, F extends symbol, E extends Effect, EO extends Effect>(
+export const orderBy = <S extends Schema, F extends symbol, E extends Effect = never, EO extends Effect = never>(
   from: Readable<S, F, E>,
   keys: <O extends Owner>(columns: Columns<S, O>) => NonEmpty<OrderKey<O, EO>>,
 ): Query<S, F, 'ordered', E | EO> => {
