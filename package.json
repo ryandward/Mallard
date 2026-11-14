@@ -1,5 +1,22 @@
 {
   "name": "mallard",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./unsafe": "./src/unsafe.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "test": "node --test --test-concurrency=1 'test/**/*.test.ts'",
+    "test:e2e": "node --test 'test/e2e/**/*.e2e.ts'",
+    "generate": "node scripts/generate.ts"
+  },
+  "dependencies": {
+    "@duckdb/node-api": "2.0.0-r.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "typescript": "6.0.3"
+  }
 }
