@@ -1,7 +1,7 @@
 /**
- * Asks DuckDB what columns a source has: a table (a CSV file is loaded into one first, by `loadCsv`), or SQL
- * text from `mallard/unsafe`. The source is read as a row, `SELECT "r" FROM
- * (SELECT * FROM source) AS "r" LIMIT 0`, which DuckDB types as one STRUCT whose fields are the columns, by
+ * Asks DuckDB what columns a source has: a table, or SQL text from `mallard/unsafe`. The source is read as a
+ * row, `SELECT "r" FROM (SELECT * FROM source) AS "r" LIMIT 0`, which DuckDB types as one STRUCT whose
+ * fields are the columns, by
  * name and in order; so the client's structured types come back paired with their names, never by position
  * and never as rendered text. DuckDB reports no nullability for a query's columns, so every described
  * column may be NULL.

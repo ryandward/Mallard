@@ -174,7 +174,7 @@ runtime value agrees with it, so instantiations are not interchangeable.
 
 - `Expr<C, L, O, E>`: a scalar expression.
 - `Relation<S, Free>`: something rows are read from: a table, a CTE reference, or text from
-  `mallard/unsafe`. A file is never one: a CSV file is loaded into a table once (section 8). `Free` is the
+  `mallard/unsafe`. A file is never one: Mallard reads no files (section 8). `Free` is the
   set of CTE binders it refers to and does not bind.
 - `Query<S, Free, Order, E>`: a relational expression with schema `S` and effects `E`, which is also a
   relation. `Order` is `'unordered'`, `'ordered'` or `'limited'` (the first rows of an order).
@@ -270,18 +270,9 @@ nested validity) and reads its batches, keeping validity apart from IEEE values.
 
 ## 8. Schemas from outside
 
-A CSV file is parsed once. `loadCsv(connection, path, into)` loads it into a new table in one statement,
-`CREATE TABLE ... AS SELECT * FROM read_csv(?, sample_size = -1)`: DuckDB reads every row to type each
-column, so a column of 30,000 integers followed by `abc` is VARCHAR, which is what the file holds, and the
-rows go into the table with those types. No relation reads a file. Every query reads the table, so the rows
-cannot drift from their types, no failure is left to classify at query time, and no query parses the file
-again. The caller names the table, and the load never replaces one. A file DuckDB cannot open, a file its
-CSV reader refuses, and a name the catalog refuses are outcomes of their own (`unreadable-file`,
-`malformed-file`, `name-refused`), each recognized by DuckDB's exception class, never by its message.
-
-The file's dialect (delimiter, quoting, header, leading rows to skip) is still DuckDB's guess, and a guess
-can drop or misparse rows without an error: `a,b` / `1,2` / `3,4,5` loads as the one row `(3, 4, 5)`. How a
-caller states the dialect is open.
+Mallard reads no files. A source is a table DuckDB holds or SQL text from `mallard/unsafe`; how rows get
+into a table is the caller's business, outside the library. A table's rows always fit its column types, so
+a query over a table has no parse left to fail.
 
 `describe(connection, origin)` asks DuckDB for the row type of a source (a table, or text from
 `mallard/unsafe`) and parses it from the driver's structured types, never from rendered strings, into a
@@ -312,7 +303,7 @@ elsewhere passes for one. The source carries no schema: a caller describes it an
 | `src/ast/` | the opaque handles, expression and relation nodes, operators and aggregates, generated operator tables, `letCte` |
 | `src/anf/` | lowering to A-normal form and the scope-validation pass |
 | `src/arrow/` | Arrow schema contracts (phase 2) |
-| `src/node/` | the `@duckdb/node-api` adapter: driver types to DuckType, driver values to raw values, loading a CSV file into a table, describing a source, running a compiled query, recognizing engine failures by their generated exception classes |
+| `src/node/` | the `@duckdb/node-api` adapter: driver types to DuckType, driver values to raw values, describing a source, running a compiled query, recognizing engine failures by their generated exception classes |
 | `src/index.ts` | the public entry, `mallard` |
 | `src/unsafe.ts` | the raw-SQL entry, `mallard/unsafe` |
 | `scripts/` | generators that read the engine or DuckDB's source and print modules |
@@ -328,11 +319,11 @@ Four modules are generated, and each is printed by `scripts/generate.ts` and che
 ## 11. Tests
 
 - **Live**: every construct is run against an in-memory DuckDB 2.0 and its result compared with the engine's
-  own answer. Loading is tested on files the test writes: a column whose last row is not an integer, past
-  DuckDB's default sample, loads as VARCHAR, and each refusal is its own outcome.
-- **End to end** (`test/e2e/`, read in place from `~/Downloads`): each CSV file is loaded once into a table;
-  the table's schema parses into Mallard's types and renders back to exactly what DuckDB's `DESCRIBE` prints,
-  and a typed query over the table returns what the same query written as SQL returns.
+  own answer.
+- **End to end** (`test/e2e/`, read in place from `~/Downloads`): the test's own setup loads each CSV file
+  once into a table with one DuckDB statement, outside Mallard; the table's schema parses into Mallard's types
+  and renders back to exactly what DuckDB's `DESCRIBE` prints, and a typed query over the table returns what
+  the same query written as SQL returns.
 - **Negative type tests**: a source string is compiled with the TypeScript compiler API against the library
   and the expected diagnostic is asserted. No test switches the compiler off.
 - **Drift**: each generated module is regenerated from the engine and DuckDB's source, and compared.

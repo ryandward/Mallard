@@ -71,6 +71,5 @@ export { render, type Rendered } from './emit/doc.ts';
 export { compile, type CompileIssue, type Compiled } from './anf/compile.ts';
 
 export { describe, expect, type Described, type DescribedColumn, type DescribeIssue, type ExpectIssue } from './node/describe.ts';
-export { loadCsv, type LoadIssue } from './node/load.ts';
 export { run, type ColumnIssue, type ContractIssue, type Ran } from './node/run.ts';
 export type { ResultSet } from './node/run.ts';
