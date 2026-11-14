@@ -4,6 +4,17 @@
  * Do not edit.
  */
 
+import type { ScalarKind } from '../types/catalog.generated.ts';
+
+/**
+ * A table of result kinds by two operand kinds, typed so that an entry read with generic keys is still known
+ * to be a scalar kind: TypeScript substitutes the keys into the mapped type, and every entry meets ScalarKind.
+ */
+export type KindTable<T> = { readonly [A in keyof T]: { readonly [B in keyof T[A]]: T[A][B] & ScalarKind } };
+
+/** A table of result kinds by one operand kind, typed the same way. */
+export type KindRow<T> = { readonly [A in keyof T]: T[A] & ScalarKind };
+
 /**
  * Which kinds compare with which: the pairs the engine binds `<` for where no implicit cast can fail, which
  * are two of the same kind or two numeric kinds. Any other pair compares only after an explicit cast.
@@ -42,7 +53,7 @@ export const COMPARE = {
 export type Compare = typeof COMPARE;
 
 /** What `+` returns, by the kinds of its left and right operands, where the engine binds it. */
-export const PLUS = {
+const PLUS_KINDS = {
   'BIGINT': { 'BIGINT': 'BIGINT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'HUGEINT', 'INTEGER': 'BIGINT', 'SMALLINT': 'BIGINT', 'TINYINT': 'BIGINT', 'UBIGINT': 'HUGEINT', 'UHUGEINT': 'DOUBLE', 'UINTEGER': 'BIGINT', 'USMALLINT': 'BIGINT', 'UTINYINT': 'BIGINT' },
   'DATE': { 'INTEGER': 'DATE', 'INTERVAL': 'TIMESTAMP', 'SMALLINT': 'DATE', 'TIME': 'TIMESTAMP', 'TIME WITH TIME ZONE': 'TIMESTAMP WITH TIME ZONE', 'TINYINT': 'DATE', 'USMALLINT': 'DATE', 'UTINYINT': 'DATE' },
   'DOUBLE': { 'BIGINT': 'DOUBLE', 'DOUBLE': 'DOUBLE', 'FLOAT': 'DOUBLE', 'HUGEINT': 'DOUBLE', 'INTEGER': 'DOUBLE', 'SMALLINT': 'DOUBLE', 'TINYINT': 'DOUBLE', 'UBIGINT': 'DOUBLE', 'UHUGEINT': 'DOUBLE', 'UINTEGER': 'DOUBLE', 'USMALLINT': 'DOUBLE', 'UTINYINT': 'DOUBLE' },
@@ -65,10 +76,11 @@ export const PLUS = {
   'USMALLINT': { 'BIGINT': 'BIGINT', 'DATE': 'DATE', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'HUGEINT', 'INTEGER': 'INTEGER', 'SMALLINT': 'BIGINT', 'TINYINT': 'BIGINT', 'UBIGINT': 'UBIGINT', 'UHUGEINT': 'UHUGEINT', 'UINTEGER': 'UINTEGER', 'USMALLINT': 'USMALLINT', 'UTINYINT': 'USMALLINT' },
   'UTINYINT': { 'BIGINT': 'BIGINT', 'DATE': 'DATE', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'HUGEINT', 'INTEGER': 'INTEGER', 'SMALLINT': 'SMALLINT', 'TINYINT': 'BIGINT', 'UBIGINT': 'UBIGINT', 'UHUGEINT': 'UHUGEINT', 'UINTEGER': 'UINTEGER', 'USMALLINT': 'USMALLINT', 'UTINYINT': 'UTINYINT' },
 } as const;
+export const PLUS: KindTable<typeof PLUS_KINDS> = PLUS_KINDS;
 export type Plus = typeof PLUS;
 
 /** What `-` returns, by the kinds of its left and right operands, where the engine binds it. */
-export const MINUS = {
+const MINUS_KINDS = {
   'BIGINT': { 'BIGINT': 'BIGINT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'HUGEINT', 'INTEGER': 'BIGINT', 'SMALLINT': 'BIGINT', 'TINYINT': 'BIGINT', 'UBIGINT': 'HUGEINT', 'UHUGEINT': 'DOUBLE', 'UINTEGER': 'BIGINT', 'USMALLINT': 'BIGINT', 'UTINYINT': 'BIGINT' },
   'DATE': { 'DATE': 'BIGINT', 'INTEGER': 'DATE', 'INTERVAL': 'TIMESTAMP', 'SMALLINT': 'DATE', 'TIMESTAMP': 'INTERVAL', 'TIMESTAMP WITH TIME ZONE': 'INTERVAL', 'TIMESTAMP_MS': 'INTERVAL', 'TIMESTAMP_NS': 'INTERVAL', 'TIMESTAMP_S': 'INTERVAL', 'TINYINT': 'DATE', 'USMALLINT': 'DATE', 'UTINYINT': 'DATE' },
   'DOUBLE': { 'BIGINT': 'DOUBLE', 'DOUBLE': 'DOUBLE', 'FLOAT': 'DOUBLE', 'HUGEINT': 'DOUBLE', 'INTEGER': 'DOUBLE', 'SMALLINT': 'DOUBLE', 'TINYINT': 'DOUBLE', 'UBIGINT': 'DOUBLE', 'UHUGEINT': 'DOUBLE', 'UINTEGER': 'DOUBLE', 'USMALLINT': 'DOUBLE', 'UTINYINT': 'DOUBLE' },
@@ -91,10 +103,11 @@ export const MINUS = {
   'USMALLINT': { 'BIGINT': 'BIGINT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'HUGEINT', 'INTEGER': 'INTEGER', 'SMALLINT': 'BIGINT', 'TINYINT': 'BIGINT', 'UBIGINT': 'UBIGINT', 'UHUGEINT': 'UHUGEINT', 'UINTEGER': 'UINTEGER', 'USMALLINT': 'USMALLINT', 'UTINYINT': 'USMALLINT' },
   'UTINYINT': { 'BIGINT': 'BIGINT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'HUGEINT', 'INTEGER': 'INTEGER', 'SMALLINT': 'SMALLINT', 'TINYINT': 'BIGINT', 'UBIGINT': 'UBIGINT', 'UHUGEINT': 'UHUGEINT', 'UINTEGER': 'UINTEGER', 'USMALLINT': 'USMALLINT', 'UTINYINT': 'UTINYINT' },
 } as const;
+export const MINUS: KindTable<typeof MINUS_KINDS> = MINUS_KINDS;
 export type Minus = typeof MINUS;
 
 /** What `*` returns, by the kinds of its left and right operands, where the engine binds it. */
-export const TIMES = {
+const TIMES_KINDS = {
   'BIGINT': { 'BIGINT': 'BIGINT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'HUGEINT', 'INTEGER': 'BIGINT', 'INTERVAL': 'INTERVAL', 'SMALLINT': 'BIGINT', 'TINYINT': 'BIGINT', 'UBIGINT': 'HUGEINT', 'UHUGEINT': 'DOUBLE', 'UINTEGER': 'BIGINT', 'USMALLINT': 'BIGINT', 'UTINYINT': 'BIGINT' },
   'DOUBLE': { 'BIGINT': 'DOUBLE', 'DOUBLE': 'DOUBLE', 'FLOAT': 'DOUBLE', 'HUGEINT': 'DOUBLE', 'INTEGER': 'DOUBLE', 'INTERVAL': 'INTERVAL', 'SMALLINT': 'DOUBLE', 'TINYINT': 'DOUBLE', 'UBIGINT': 'DOUBLE', 'UHUGEINT': 'DOUBLE', 'UINTEGER': 'DOUBLE', 'USMALLINT': 'DOUBLE', 'UTINYINT': 'DOUBLE' },
   'FLOAT': { 'BIGINT': 'FLOAT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'FLOAT', 'INTEGER': 'FLOAT', 'INTERVAL': 'INTERVAL', 'SMALLINT': 'FLOAT', 'TINYINT': 'FLOAT', 'UBIGINT': 'FLOAT', 'UHUGEINT': 'FLOAT', 'UINTEGER': 'FLOAT', 'USMALLINT': 'FLOAT', 'UTINYINT': 'FLOAT' },
@@ -109,10 +122,11 @@ export const TIMES = {
   'USMALLINT': { 'BIGINT': 'BIGINT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'HUGEINT', 'INTEGER': 'INTEGER', 'INTERVAL': 'INTERVAL', 'SMALLINT': 'BIGINT', 'TINYINT': 'BIGINT', 'UBIGINT': 'UBIGINT', 'UHUGEINT': 'UHUGEINT', 'UINTEGER': 'UINTEGER', 'USMALLINT': 'USMALLINT', 'UTINYINT': 'USMALLINT' },
   'UTINYINT': { 'BIGINT': 'BIGINT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'HUGEINT', 'INTEGER': 'INTEGER', 'INTERVAL': 'INTERVAL', 'SMALLINT': 'SMALLINT', 'TINYINT': 'BIGINT', 'UBIGINT': 'UBIGINT', 'UHUGEINT': 'UHUGEINT', 'UINTEGER': 'UINTEGER', 'USMALLINT': 'USMALLINT', 'UTINYINT': 'UTINYINT' },
 } as const;
+export const TIMES: KindTable<typeof TIMES_KINDS> = TIMES_KINDS;
 export type Times = typeof TIMES;
 
 /** What `/` returns, by the kinds of its left and right operands, where the engine binds it. */
-export const DIVIDE = {
+const DIVIDE_KINDS = {
   'BIGINT': { 'BIGINT': 'DOUBLE', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'DOUBLE', 'INTEGER': 'DOUBLE', 'SMALLINT': 'DOUBLE', 'TINYINT': 'DOUBLE', 'UBIGINT': 'DOUBLE', 'UHUGEINT': 'DOUBLE', 'UINTEGER': 'DOUBLE', 'USMALLINT': 'DOUBLE', 'UTINYINT': 'DOUBLE' },
   'DOUBLE': { 'BIGINT': 'DOUBLE', 'DOUBLE': 'DOUBLE', 'FLOAT': 'DOUBLE', 'HUGEINT': 'DOUBLE', 'INTEGER': 'DOUBLE', 'SMALLINT': 'DOUBLE', 'TINYINT': 'DOUBLE', 'UBIGINT': 'DOUBLE', 'UHUGEINT': 'DOUBLE', 'UINTEGER': 'DOUBLE', 'USMALLINT': 'DOUBLE', 'UTINYINT': 'DOUBLE' },
   'FLOAT': { 'BIGINT': 'FLOAT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'FLOAT', 'INTEGER': 'FLOAT', 'SMALLINT': 'FLOAT', 'TINYINT': 'FLOAT', 'UBIGINT': 'FLOAT', 'UHUGEINT': 'FLOAT', 'UINTEGER': 'FLOAT', 'USMALLINT': 'FLOAT', 'UTINYINT': 'FLOAT' },
@@ -127,10 +141,11 @@ export const DIVIDE = {
   'USMALLINT': { 'BIGINT': 'DOUBLE', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'DOUBLE', 'INTEGER': 'DOUBLE', 'SMALLINT': 'DOUBLE', 'TINYINT': 'DOUBLE', 'UBIGINT': 'DOUBLE', 'UHUGEINT': 'DOUBLE', 'UINTEGER': 'DOUBLE', 'USMALLINT': 'DOUBLE', 'UTINYINT': 'DOUBLE' },
   'UTINYINT': { 'BIGINT': 'DOUBLE', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'DOUBLE', 'INTEGER': 'DOUBLE', 'SMALLINT': 'DOUBLE', 'TINYINT': 'DOUBLE', 'UBIGINT': 'DOUBLE', 'UHUGEINT': 'DOUBLE', 'UINTEGER': 'DOUBLE', 'USMALLINT': 'DOUBLE', 'UTINYINT': 'DOUBLE' },
 } as const;
+export const DIVIDE: KindTable<typeof DIVIDE_KINDS> = DIVIDE_KINDS;
 export type Divide = typeof DIVIDE;
 
 /** What `//` returns, by the kinds of its left and right operands, where the engine binds it. */
-export const INTEGER_DIVIDE = {
+const INTEGER_DIVIDE_KINDS = {
   'BIGINT': { 'BIGINT': 'BIGINT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'HUGEINT', 'INTEGER': 'BIGINT', 'SMALLINT': 'BIGINT', 'TINYINT': 'BIGINT', 'UBIGINT': 'HUGEINT', 'UHUGEINT': 'DOUBLE', 'UINTEGER': 'BIGINT', 'USMALLINT': 'BIGINT', 'UTINYINT': 'BIGINT' },
   'DOUBLE': { 'BIGINT': 'DOUBLE', 'DOUBLE': 'DOUBLE', 'FLOAT': 'DOUBLE', 'HUGEINT': 'DOUBLE', 'INTEGER': 'DOUBLE', 'SMALLINT': 'DOUBLE', 'TINYINT': 'DOUBLE', 'UBIGINT': 'DOUBLE', 'UHUGEINT': 'DOUBLE', 'UINTEGER': 'DOUBLE', 'USMALLINT': 'DOUBLE', 'UTINYINT': 'DOUBLE' },
   'FLOAT': { 'BIGINT': 'FLOAT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'FLOAT', 'INTEGER': 'FLOAT', 'SMALLINT': 'FLOAT', 'TINYINT': 'FLOAT', 'UBIGINT': 'FLOAT', 'UHUGEINT': 'FLOAT', 'UINTEGER': 'FLOAT', 'USMALLINT': 'FLOAT', 'UTINYINT': 'FLOAT' },
@@ -144,10 +159,11 @@ export const INTEGER_DIVIDE = {
   'USMALLINT': { 'BIGINT': 'BIGINT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'HUGEINT', 'INTEGER': 'INTEGER', 'SMALLINT': 'BIGINT', 'TINYINT': 'BIGINT', 'UBIGINT': 'UBIGINT', 'UHUGEINT': 'UHUGEINT', 'UINTEGER': 'UINTEGER', 'USMALLINT': 'USMALLINT', 'UTINYINT': 'USMALLINT' },
   'UTINYINT': { 'BIGINT': 'BIGINT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'HUGEINT', 'INTEGER': 'INTEGER', 'SMALLINT': 'SMALLINT', 'TINYINT': 'BIGINT', 'UBIGINT': 'UBIGINT', 'UHUGEINT': 'UHUGEINT', 'UINTEGER': 'UINTEGER', 'USMALLINT': 'USMALLINT', 'UTINYINT': 'UTINYINT' },
 } as const;
+export const INTEGER_DIVIDE: KindTable<typeof INTEGER_DIVIDE_KINDS> = INTEGER_DIVIDE_KINDS;
 export type IntegerDivide = typeof INTEGER_DIVIDE;
 
 /** What `%` returns, by the kinds of its left and right operands, where the engine binds it. */
-export const MODULO = {
+const MODULO_KINDS = {
   'BIGINT': { 'BIGINT': 'BIGINT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'HUGEINT', 'INTEGER': 'BIGINT', 'SMALLINT': 'BIGINT', 'TINYINT': 'BIGINT', 'UBIGINT': 'HUGEINT', 'UHUGEINT': 'DOUBLE', 'UINTEGER': 'BIGINT', 'USMALLINT': 'BIGINT', 'UTINYINT': 'BIGINT' },
   'DOUBLE': { 'BIGINT': 'DOUBLE', 'DOUBLE': 'DOUBLE', 'FLOAT': 'DOUBLE', 'HUGEINT': 'DOUBLE', 'INTEGER': 'DOUBLE', 'SMALLINT': 'DOUBLE', 'TINYINT': 'DOUBLE', 'UBIGINT': 'DOUBLE', 'UHUGEINT': 'DOUBLE', 'UINTEGER': 'DOUBLE', 'USMALLINT': 'DOUBLE', 'UTINYINT': 'DOUBLE' },
   'FLOAT': { 'BIGINT': 'FLOAT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'FLOAT', 'INTEGER': 'FLOAT', 'SMALLINT': 'FLOAT', 'TINYINT': 'FLOAT', 'UBIGINT': 'FLOAT', 'UHUGEINT': 'FLOAT', 'UINTEGER': 'FLOAT', 'USMALLINT': 'FLOAT', 'UTINYINT': 'FLOAT' },
@@ -161,10 +177,11 @@ export const MODULO = {
   'USMALLINT': { 'BIGINT': 'BIGINT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'HUGEINT', 'INTEGER': 'INTEGER', 'SMALLINT': 'BIGINT', 'TINYINT': 'BIGINT', 'UBIGINT': 'UBIGINT', 'UHUGEINT': 'UHUGEINT', 'UINTEGER': 'UINTEGER', 'USMALLINT': 'USMALLINT', 'UTINYINT': 'USMALLINT' },
   'UTINYINT': { 'BIGINT': 'BIGINT', 'DOUBLE': 'DOUBLE', 'FLOAT': 'FLOAT', 'HUGEINT': 'HUGEINT', 'INTEGER': 'INTEGER', 'SMALLINT': 'SMALLINT', 'TINYINT': 'BIGINT', 'UBIGINT': 'UBIGINT', 'UHUGEINT': 'UHUGEINT', 'UINTEGER': 'UINTEGER', 'USMALLINT': 'USMALLINT', 'UTINYINT': 'UTINYINT' },
 } as const;
+export const MODULO: KindTable<typeof MODULO_KINDS> = MODULO_KINDS;
 export type Modulo = typeof MODULO;
 
 /** What `sum` returns, by the kind of its argument, where the engine binds it. */
-export const SUM = {
+const SUM_KINDS = {
   'BIGINT': 'HUGEINT',
   'BOOLEAN': 'HUGEINT',
   'DOUBLE': 'DOUBLE',
@@ -179,10 +196,11 @@ export const SUM = {
   'USMALLINT': 'HUGEINT',
   'UTINYINT': 'HUGEINT',
 } as const;
+export const SUM: KindRow<typeof SUM_KINDS> = SUM_KINDS;
 export type Sum = typeof SUM;
 
 /** What `avg` returns, by the kind of its argument, where the engine binds it. */
-export const AVG = {
+const AVG_KINDS = {
   'BIGINT': 'DOUBLE',
   'DATE': 'TIMESTAMP',
   'DOUBLE': 'DOUBLE',
@@ -205,10 +223,11 @@ export const AVG = {
   'USMALLINT': 'DOUBLE',
   'UTINYINT': 'DOUBLE',
 } as const;
+export const AVG: KindRow<typeof AVG_KINDS> = AVG_KINDS;
 export type Avg = typeof AVG;
 
 /** What `min` returns, by the kind of its argument, where the engine binds it. */
-export const MIN = {
+const MIN_KINDS = {
   'BIGINT': 'BIGINT',
   'BIT': 'BIT',
   'BLOB': 'BLOB',
@@ -238,10 +257,11 @@ export const MIN = {
   'UUID': 'UUID',
   'VARCHAR': 'VARCHAR',
 } as const;
+export const MIN: KindRow<typeof MIN_KINDS> = MIN_KINDS;
 export type Min = typeof MIN;
 
 /** What `max` returns, by the kind of its argument, where the engine binds it. */
-export const MAX = {
+const MAX_KINDS = {
   'BIGINT': 'BIGINT',
   'BIT': 'BIT',
   'BLOB': 'BLOB',
@@ -271,4 +291,5 @@ export const MAX = {
   'UUID': 'UUID',
   'VARCHAR': 'VARCHAR',
 } as const;
+export const MAX: KindRow<typeof MAX_KINDS> = MAX_KINDS;
 export type Max = typeof MAX;

@@ -90,6 +90,42 @@ export const FLOAT_CLASSES_OF: { readonly [K in ScalarKind]: readonly FloatClass
   'VARIANT': NO_FLOAT_CLASSES,
 };
 
+/** Whether each scalar type computes in IEEE floats, where overflow is infinity, or exactly, where overflow fails. */
+export type FloatnessOf = { readonly [K in ScalarKind]: K extends FloatKind ? 'float' : 'exact' };
+export const FLOATNESS: FloatnessOf = {
+  'BIGINT': 'exact',
+  'BIGNUM': 'exact',
+  'BIT': 'exact',
+  'BLOB': 'exact',
+  'BOOLEAN': 'exact',
+  'DATE': 'exact',
+  'DOUBLE': 'float',
+  'FLOAT': 'float',
+  'HUGEINT': 'exact',
+  'INTEGER': 'exact',
+  'INTERVAL': 'exact',
+  'NULL': 'exact',
+  'SMALLINT': 'exact',
+  'TIME': 'exact',
+  'TIME WITH TIME ZONE': 'exact',
+  'TIMESTAMP': 'exact',
+  'TIMESTAMP WITH TIME ZONE': 'exact',
+  'TIMESTAMPTZ_NS': 'exact',
+  'TIMESTAMP_MS': 'exact',
+  'TIMESTAMP_NS': 'exact',
+  'TIMESTAMP_S': 'exact',
+  'TIME_NS': 'exact',
+  'TINYINT': 'exact',
+  'UBIGINT': 'exact',
+  'UHUGEINT': 'exact',
+  'UINTEGER': 'exact',
+  'USMALLINT': 'exact',
+  'UTINYINT': 'exact',
+  'UUID': 'exact',
+  'VARCHAR': 'exact',
+  'VARIANT': 'exact',
+};
+
 /** The scalar types whose values the engine orders: `<` binds for two of the same type. */
 export const ORDERABLE_KINDS = ['BIGINT', 'BIGNUM', 'BIT', 'BLOB', 'BOOLEAN', 'DATE', 'DOUBLE', 'FLOAT', 'HUGEINT', 'INTEGER', 'INTERVAL', 'NULL', 'SMALLINT', 'TIME', 'TIME WITH TIME ZONE', 'TIMESTAMP', 'TIMESTAMP WITH TIME ZONE', 'TIMESTAMPTZ_NS', 'TIMESTAMP_MS', 'TIMESTAMP_NS', 'TIMESTAMP_S', 'TIME_NS', 'TINYINT', 'UBIGINT', 'UHUGEINT', 'UINTEGER', 'USMALLINT', 'UTINYINT', 'UUID', 'VARCHAR', 'VARIANT'] as const;
 export type OrderableKind = (typeof ORDERABLE_KINDS)[number];

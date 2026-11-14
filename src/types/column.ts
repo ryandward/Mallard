@@ -38,6 +38,11 @@ export class Column<C extends AnyColumnType> {
   get handle(): string {
     return this.#column;
   }
+
+  /** A column holds itself, so a record of columns reads like a record of expressions: each by its `column`. */
+  get column(): Column<C> {
+    return this;
+  }
 }
 
 /** A value whose column may hold NULL, or may not: `NULL` joins the values exactly when the column is nullable. */

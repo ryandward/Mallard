@@ -231,3 +231,32 @@ export const typeKey = (type: DuckType): string => {
 
 /** Whether two types are the same DuckDB type, with the same children NULL in the same way. */
 export const sameType = (a: DuckType, b: DuckType): boolean => typeKey(a) === typeKey(b);
+
+const reportedChild = (of: Child): Child => child(reportedForm(of.type), 'nullable');
+
+/**
+ * A type as DuckDB reports it: the same type, with every child nullable, because the engine does not track
+ * whether a child can be NULL. Two types the engine cannot tell apart have the same reported form.
+ */
+export const reportedForm = (type: DuckType): DuckType => {
+  switch (type.type) {
+    case 'scalar':
+    case 'decimal':
+    case 'enum':
+    case 'json':
+    case 'geometry':
+      return type;
+    case 'list':
+      return list(reportedChild(type.element));
+    case 'array':
+      return { type: 'array', element: reportedChild(type.element), length: type.length };
+    case 'struct':
+      return { type: 'struct', fields: type.fields.map((field) => ({ name: field.name, child: reportedChild(field.child) })) };
+    case 'map':
+      return map(reportedForm(type.key), reportedChild(type.value));
+    case 'union':
+      return { type: 'union', members: { first: { tag: type.members.first.tag, child: reportedChild(type.members.first.child) }, rest: type.members.rest.map((member) => ({ tag: member.tag, child: reportedChild(member.child) })) } };
+    case 'tuple':
+      return tuple(type.items.map(reportedChild));
+  }
+};
