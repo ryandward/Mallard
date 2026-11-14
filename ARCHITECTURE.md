@@ -39,18 +39,27 @@ contract, effects recognized by exception class, `describe` and `expect`, and `m
 |---|---|---|
 | Scalar kinds and parameterized types | `duckdb_types()`; `LogicalTypeId` in `types.hpp` | `catalog.generated.ts` (exists) |
 | Implicit casts | `can_cast_implicitly(source, target)`, the engine's `CastRules::ImplicitCast` as a function: INTEGER to BIGINT and DATE to TIMESTAMP are implicit, BIGINT to INTEGER and VARCHAR to INTEGER are not | `casts.generated.ts` |
-| Explicit casts, and whether one can fail | Whether `TRY_CAST(NULL::A AS B)` binds; failure found by casting each source kind's boundary values, which the generator finds by asking the engine | `casts.generated.ts` |
+| Implicit cast costs | `TargetTypeCost` and the per-source `ImplicitCast...` rules in `cast_rules.cpp` at v2.0.0 (BIGINT 101, INTEGER 102, HUGEINT 103, DOUBLE 104, VARCHAR 149, nested types 160, templates 1,000,000), checked pair by pair against `can_cast_implicitly` | `casts.generated.ts` |
+| Explicit casts, and whether one can fail | Whether `TRY_CAST(NULL::A AS B)` binds; failure found by casting each source kind's boundary values under `TRY()`, and the failure's exception class by casting a failing value without it | `casts.generated.ts` |
 | Functions | `duckdb_functions()`: 1,672 scalar overloads (784 names), 1,168 aggregate (79), 13 window, 140 macros, 168 table functions; `parameter_types` with templates (`T`, `T[]`, `ANY`), `return_type`, `varargs`, `stability`, `has_side_effects` | `functions.generated.ts` |
-| Overload resolution | The engine itself: `typeof(f(NULL::K1, ...))` over the closed set of kinds | `functions.generated.ts` |
+| Overload resolution | DuckDB's binder rule applied to generated data: the overload with the cheapest sum of implicit-cast costs wins, and a tie is ambiguous. The drift test checks the rule's choice against the engine's own `typeof(...)` | `functions.generated.ts` |
 | Purity | `stability`: CONSISTENT, CONSISTENT_WITHIN_QUERY (13 scalar functions), VOLATILE (19 overloads); `has_side_effects` (`random`, `gen_random_uuid`, `nextval`, `error`, ...) | `functions.generated.ts` |
-| The SQL AST | `src/include/duckdb/storage/serialization/*.json` at v2.0.0: 19 expression classes, 9 query nodes (select, set operation, CTE, recursive CTE, insert, update, delete, merge, copy), 9 table references, 5 result modifiers | `sql_ast.generated.ts` |
-| Whether emitted SQL means what Mallard built | `json_serialize_sql(sql)`, DuckDB's own parse tree of Mallard's text | tests |
+| Function effects | Each overload evaluated on a grid of boundary values under `TRY()`, with a memory limit; a failing value is re-run without `TRY()` for DuckDB's exception class. Side-effecting functions are never evaluated | `functions.generated.ts` |
+| The SQL AST | `src/include/duckdb/storage/serialization/*.json` at v2.0.0: 19 expression classes, 9 query nodes (select, set operation, CTE, recursive CTE, insert, update, delete, merge, copy), 9 table references, 5 result modifiers; enum values from `enum_util.cpp` | `sql_ast.generated.ts` |
+| Whether emitted SQL means what Mallard built | `json_serialize_sql(sql, skip_default := true)`, DuckDB's own parse tree of Mallard's text. Without `skip_default`, an unset `query_location` is 18446744073709551615, which `JSON.parse` silently rounds to 18446744073709552000 | tests |
 | Exception classes | `EXCEPTION_MAP` in `exception.cpp` | `exceptions.generated.ts` (exists) |
 | Client type ids | `@duckdb/node-api` | `type_ids.generated.ts` (exists) |
 | A database's tables | `duckdb_columns()` (types, `is_nullable`); `duckdb_constraints()` (NOT NULL, PRIMARY KEY, UNIQUE) | per-project table modules |
 
 Every generator prints its module; the module is committed; a drift test regenerates it and fails on any
-difference, as the existing four do.
+difference, as the existing four do. Probes too slow for every test run (resolution checks, effect grids) run in
+a test project of their own, as the CSV suite does.
+
+**Why resolution is a rule, not a table.** Enumerating every argument tuple the implicit casts allow is
+5,263,449 engine probes, about 43 minutes at half a millisecond each; eight high-arity functions account for
+most of it (`to_aggregate_state` with five arguments alone is 1,620,000), and a table that size could not be a
+TypeScript type. So the types apply DuckDB's binder rule to compact generated data, and the engine checks the
+rule: exhaustively for functions with few tuples, by sample for the rest.
 
 **What is not data anywhere, stated plainly:**
 
@@ -67,6 +76,10 @@ difference, as the existing four do.
   NULL constant is refused, a sample constant is accepted. Their value domains come from DuckDB's source enums
   where it has one.
 - **Macros** declare no return type; they are typed by probing, like any function.
+- **Which window functions depend on the order of tied rows.** The catalog does not say. The rank family
+  (`rank`, `dense_rank`, `percent_rank`, `cume_dist`) computes over groups of peers and is tie-insensitive;
+  every other window function, and any aggregate over a ROWS frame, is treated as tie-sensitive. That default
+  can only over-materialize, never under.
 
 ## 4. The pipeline
 
@@ -133,7 +146,11 @@ or a caller in plain JavaScript, never a typed caller's mistake.
   the query (CONSISTENT_WITHIN_QUERY), or volatile (VOLATILE, or any side effect).
 - **Determinism of relations.** ORDER BY with LIMIT is deterministic only when its keys are total, meaning a
   PRIMARY KEY or a UNIQUE NOT NULL column is among them (known from `duckdb_constraints()`). Otherwise ties make
-  it nondeterministic.
+  it nondeterministic. The same check applies wherever the order of tied rows shows: a tie-sensitive window
+  function (`row_number`, `ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value`, or an aggregate over
+  a ROWS frame) is deterministic only when its partition and order keys together are total, and an aggregate
+  whose result depends on input order (`list`, `string_agg`, `first`) only when its own ORDER BY is. A shared
+  relation that is nondeterministic by any of these is MATERIALIZED.
 - **Hash-consing.** Structurally equal pure nodes are one node, which is how common subexpressions are found.
   Volatile nodes are equal only by identity.
 
@@ -155,8 +172,12 @@ section 5 after it.
    A volatile, side-effecting or nondeterministic one is MATERIALIZED. That is required, not tuning: DuckDB 2.0
    inlines a CTE read once, and may inline one read several times when it is cheap or read under a LIMIT
    (`src/optimizer/cte_inlining.cpp`), which would evaluate it twice.
-6. **Expression sharing.** A shared non-trivial expression is computed once, in the projection of the block below
-   its consumers. A volatile one must be.
+6. **Expression sharing.** A shared non-trivial expression is hoisted into the projection of the block below its
+   consumers only when it is pure and total (no probed effects). Hoisting evaluates it on every row, and an
+   expression guarded by a CASE branch (or by a later `coalesce` argument) must not run where its guard fails.
+   A pure expression that can fail stays at each use; being pure, its copies agree. A volatile or
+   side-effecting expression shared by identity is hoisted only when none of its uses is guarded. Shared across
+   a guard, it is a named compile issue, because one evaluation and the guard cannot both hold.
 
 **The block algebra.** A SELECT block's clauses run in a fixed order: FROM, WHERE, GROUP BY, HAVING, WINDOW,
 QUALIFY, SELECT, DISTINCT, ORDER BY, LIMIT. An operator applied to a block fuses into it only where that order
@@ -183,7 +204,7 @@ WITH entry when it is shared.
 - every MATERIALIZED entry is volatile, side-effecting or nondeterministic;
 - no two adjacent blocks would fuse under the algebra;
 - no pure non-trivial expression is computed twice in one block;
-- the text parses, under `json_serialize_sql`, to exactly the AST Mallard built.
+- the text parses, under `json_serialize_sql(sql, skip_default := true)`, to exactly the AST Mallard built.
 
 "Optimal" means this normal form. Join order and physical plans stay with DuckDB, because only the engine has
 statistics.
@@ -200,7 +221,10 @@ results.
   concurrent `ALTER TABLE` stays invisible and the query binds against the same snapshot (verified), so the check
   and the query cannot disagree. A mismatch is a named outcome.
 - **The result contract, coming out.** As built.
-- **Effects.** As built: recognized by exception class, and an undeclared one is `broke-contract`.
+- **Effects.** Recognized by exception class, and an undeclared one is `broke-contract`. Effects become the
+  generated exception classes. The two refinements `engine_error.ts` makes today by matching message text
+  ("Division by zero in expression", "More than one row returned by a subquery") go, because a failure is
+  classified by its class alone.
 
 What compile time cannot do: TypeScript sees a catalog as it was when its module was generated, never the live
 database. The generated types make a query well-formed against that snapshot; the catalog contract makes running
@@ -208,7 +232,8 @@ it sound against the live one. Neither is enough alone.
 
 ## 9. Build order
 
-1. Generators: casts, functions (resolution, purity, probed effects), the SQL AST; each with its drift test.
+1. Generators: casts (relation, costs, failure classes), functions (overloads, purity, probed effects), the SQL
+   AST; each with its drift test, and the slow engine checks in a test project of their own.
 2. The IR, reification and the verifier, with today's lowering kept as the reference semantics.
 3. The passes, lowering into the generated AST, and emission; the normal-form and differential tests.
 4. The front-end laws: closed relations replace `letCte`; non-empty and folded-unique outputs.
