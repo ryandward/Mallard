@@ -8,6 +8,7 @@
  *   node scripts/generate.ts scalar-functions     (src/ast/scalar_functions.generated.ts)
  *   node scripts/generate.ts aggregate-functions  (src/ast/aggregate_functions.generated.ts)
  *   node scripts/generate.ts window-functions     (src/ast/window_functions.generated.ts)
+ *   node scripts/generate.ts sql-ast      (src/emit/sql_ast.generated.ts)
  *   node scripts/generate.ts casts        (src/types/casts.generated.ts)
  *
  * L checks every TypeScript file an edit writes, so the printed module is landed with an edit, never

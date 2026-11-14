@@ -21,6 +21,7 @@ import {
   type TypeIdFact,
 } from './catalog.ts';
 import { readCasts, type CastProbe, type TryCast } from './casts.ts';
+import { sqlAstModule } from './sql_ast.ts';
 import { FUNCTION_KINDS, readFunctions, type FunctionKind, type OverloadFact } from './functions.ts';
 import { DUCKDB_TAG, EXCEPTION_SOURCE, readExceptions, type ExceptionFact, type ExceptionsRead } from './exceptions.ts';
 import { readEnumTables, readOtherSourceReturns, readTargetCosts, unread, type ArmCost, type EnumValue, type TargetCosts, type Unread } from './source.ts';
@@ -633,6 +634,7 @@ export const MODULES: readonly GeneratedModule[] = [
   { name: 'operators', path: 'src/ast/operators.generated.ts', derive: operatorsModule },
   { name: 'type-ids', path: 'src/node/type_ids.generated.ts', derive: typeIdsModule },
   ...FUNCTION_GENERATED,
+  { name: 'sql-ast', path: 'src/emit/sql_ast.generated.ts', derive: sqlAstModule },
 ];
 
 /** The modules whose probes take long enough that only the drift project derives them again. */
