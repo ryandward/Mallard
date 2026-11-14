@@ -1,7 +1,9 @@
 /**
  * SQL as an immutable document: text, concatenations, lists joined by a separator, and parameters. Building a
- * query composes documents without copying them; rendering walks the tree once, writing the text and naming
- * each distinct parameter (`$p1`, `$p2`, …) where it first occurs.
+ * query composes documents without copying them. Rendering walks the tree once, writing each parameter as `?`
+ * and listing its value at the same point of the same walk, so the text and its values can't disagree:
+ * DuckDB binds `?` in the order the text writes them, and refuses a statement given one value too few or
+ * too many.
  */
 import type { AnyParam } from './param.ts';
 
@@ -22,77 +24,28 @@ export const param = (bound: AnyParam): Doc => ({ doc: 'param', param: bound });
 /** A document in parentheses. */
 export const parens = (inner: Doc): Doc => concat(text('('), inner, text(')'));
 
-/** A name a rendered query gives a parameter, and the parameter it names. */
-export interface Binding {
-  readonly name: string;
-  readonly param: AnyParam;
-}
-
-/** A query as the driver takes it: its text, and each parameter's binding by name, in the order first written. */
+/** A query as the driver takes it: its text, and the parameter of each `?` in it, in the order the text writes them. */
 export interface Rendered {
   readonly sql: string;
-  readonly bindings: readonly Binding[];
+  readonly params: readonly AnyParam[];
 }
 
-/** The parameters named so far, by the parameter, and their bindings in the order named. */
-interface Named {
-  readonly names: ReadonlyMap<AnyParam, string>;
-  readonly bindings: readonly Binding[];
-}
-
-interface Written {
-  readonly text: string;
-  readonly named: Named;
-}
-
-/** Where a parameter is met: the first time, when it takes the next name, or again, under the name it took. */
-type Occurrence = { readonly occurrence: 'first'; readonly name: string } | { readonly occurrence: 'again'; readonly name: string };
-
-const occurrenceOf = (bound: AnyParam, named: Named): Occurrence => {
-  const seen = named.names.get(bound);
-  return seen === undefined ? { occurrence: 'first', name: `p${named.bindings.length + 1}` } : { occurrence: 'again', name: seen };
+/** Renders parts in order, the separator between each two. */
+const renderParts = (parts: readonly Doc[], separator: string): Rendered => {
+  const rendered = parts.map(render);
+  return { sql: rendered.map((part) => part.sql).join(separator), params: rendered.flatMap((part) => part.params) };
 };
 
-const writeParam = (bound: AnyParam, named: Named): Written => {
-  const occurrence = occurrenceOf(bound, named);
-  switch (occurrence.occurrence) {
-    case 'first':
-      return {
-        text: `$${occurrence.name}`,
-        named: { names: new Map([...named.names, [bound, occurrence.name]]), bindings: [...named.bindings, { name: occurrence.name, param: bound }] },
-      };
-    case 'again':
-      return { text: `$${occurrence.name}`, named };
-  }
-};
-
-/** Writes parts in order, each after the separator but the first. */
-const writeParts = (parts: readonly Doc[], separator: string, named: Named): Written => {
-  const written = parts.reduce<{ readonly text: string; readonly named: Named; readonly count: number }>(
-    (sofar, part) => {
-      const next = write(part, sofar.named);
-      return { text: sofar.count === 0 ? next.text : `${sofar.text}${separator}${next.text}`, named: next.named, count: sofar.count + 1 };
-    },
-    { text: '', named, count: 0 },
-  );
-  return { text: written.text, named: written.named };
-};
-
-const write = (doc: Doc, named: Named): Written => {
+/** Writes a document as SQL text, each parameter as `?`, and lists the parameters in the order the text writes them. */
+export const render = (doc: Doc): Rendered => {
   switch (doc.doc) {
     case 'text':
-      return { text: doc.text, named };
+      return { sql: doc.text, params: [] };
     case 'concat':
-      return writeParts(doc.parts, '', named);
+      return renderParts(doc.parts, '');
     case 'join':
-      return writeParts(doc.parts, doc.separator, named);
+      return renderParts(doc.parts, doc.separator);
     case 'param':
-      return writeParam(doc.param, named);
+      return { sql: '?', params: [doc.param] };
   }
-};
-
-/** Writes a document as SQL text and the bindings its parameters need. */
-export const render = (doc: Doc): Rendered => {
-  const written = write(doc, { names: new Map(), bindings: [] });
-  return { sql: written.text, bindings: written.named.bindings };
 };

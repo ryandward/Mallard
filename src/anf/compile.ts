@@ -15,7 +15,7 @@ import type { Effect } from '../types/axes.ts';
 import { collisions, foldedName } from '../types/duck_type.ts';
 import { gather, itemsOf, ok, type NonEmpty, type Result } from '../types/result.ts';
 import type { ExprNode, Group, Output, Schema, Scope } from '../ast/expr.ts';
-import type { Item, LetFrame, Materialization, OrderNode, OrderedPlan, Order, Origin, PlanOf, Query, RelNode } from '../ast/relation.ts';
+import { insideLets, type Item, type LetFrame, type Materialization, type OrderNode, type OrderedPlan, type Order, type Origin, type PlanOf, type Query, type RelNode } from '../ast/relation.ts';
 
 /** Why a query does not compile. */
 export type CompileIssue =
@@ -233,42 +233,29 @@ const lower = (node: RelNode, environment: Environment, next: number): Lowered =
       return bind(ordered.lowered, { doc: ordered.select, issues: [] });
     }
     case 'let': {
-      const scoped = letScope(node.frame, environment, next);
-      const body = lower(node.body, scoped.environment, scoped.lowered.next);
-      return { bindings: [...scoped.lowered.bindings, ...body.bindings], from: body.from, issues: [...scoped.lowered.issues, ...body.issues], next: body.next };
+      const definition = lower(node.frame.definition, environment, next);
+      const name = `r${definition.next}`;
+      const body = lower(node.body, new Map([...environment, [node.frame.binder, name]]), definition.next + 1);
+      return {
+        bindings: [...definition.bindings, { name, select: concat(text('SELECT * FROM '), definition.from), materialization: node.frame.materialization }, ...body.bindings],
+        from: body.from,
+        issues: [...definition.issues, ...body.issues],
+        next: body.next,
+      };
     }
   }
 };
 
-/** A CTE's own binding, named next, with its materialization, and the environment its body sees. */
-const letScope = (frame: LetFrame, environment: Environment, next: number): { readonly lowered: Lowered; readonly environment: Environment } => {
-  const definition = lower(frame.definition, environment, next);
-  const name = `r${definition.next}`;
-  return {
-    lowered: {
-      bindings: [...definition.bindings, { name, select: concat(text('SELECT * FROM '), definition.from), materialization: frame.materialization }],
-      from: text(identifier(name)),
-      issues: definition.issues,
-      next: definition.next + 1,
-    },
-    environment: new Map([...environment, [frame.binder, name]]),
-  };
-};
-
-/** An ordered step's bindings, and its SELECT with ORDER BY and LIMIT, written last so its order is kept. */
+/**
+ * An ordered step's bindings, and its SELECT with ORDER BY and LIMIT, written last so its order is kept. The
+ * CTEs around the step bind before it, as the `let`s they are.
+ */
 const lowerOrdered = (plan: OrderedPlan, environment: Environment, next: number): { readonly lowered: Lowered; readonly select: Doc } => {
-  const scoped = plan.lets.reduce<{ readonly lowered: Lowered; readonly environment: Environment }>(
-    (sofar, frame) => {
-      const inner = letScope(frame, sofar.environment, sofar.lowered.next);
-      return { lowered: { ...inner.lowered, bindings: [...sofar.lowered.bindings, ...inner.lowered.bindings], issues: [...sofar.lowered.issues, ...inner.lowered.issues] }, environment: inner.environment };
-    },
-    { lowered: { bindings: [], from: text(''), issues: [], next }, environment },
-  );
-  const from = lower(plan.from, scoped.environment, scoped.lowered.next);
+  const from = lower(insideLets(plan.lets, plan.from), environment, next);
   const keys = orderKeys(plan.keys, { at: 'rows', scope: plan.scope });
   const limited = plan.limit.limit === 'none' ? text('') : concat(text(' LIMIT '), param(plan.limit.count));
   return {
-    lowered: { bindings: [...scoped.lowered.bindings, ...from.bindings], from: from.from, issues: [...scoped.lowered.issues, ...from.issues, ...keys.issues], next: from.next },
+    lowered: { bindings: from.bindings, from: from.from, issues: [...from.issues, ...keys.issues], next: from.next },
     select: concat(text('SELECT * FROM '), from.from, text(` AS ${ROW_ALIAS} ORDER BY `), keys.doc, limited),
   };
 };
@@ -332,7 +319,7 @@ const freeIn = (node: RelNode): ReadonlySet<symbol> => {
   }
 };
 
-const freeInPlan = (plan: OrderedPlan): ReadonlySet<symbol> => plan.lets.reduceRight((inner, frame) => freeAround(frame, inner), freeIn(plan.from));
+const freeInPlan = (plan: OrderedPlan): ReadonlySet<symbol> => freeIn(insideLets(plan.lets, plan.from));
 
 /** How a plan of each order state reports the binders it leaves free. */
 const FREE_IN_PLAN: { readonly [K in Order]: (plan: PlanOf[K]) => ReadonlySet<symbol> } = {

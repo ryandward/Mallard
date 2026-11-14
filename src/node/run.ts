@@ -29,7 +29,7 @@ import {
 } from '@duckdb/node-api';
 import type { Compiled } from '../anf/compile.ts';
 import type { Holder, Output, Schema } from '../ast/expr.ts';
-import { render, type Binding } from '../emit/doc.ts';
+import { render, type Rendered } from '../emit/doc.ts';
 import type { Param, ParamKind } from '../emit/param.ts';
 import type { Effect } from '../types/axes.ts';
 import type { AnyColumnType } from '../types/column.ts';
@@ -68,13 +68,13 @@ export type Executed =
   | { readonly executed: 'ok'; readonly reader: DuckDBResultReader }
   | { readonly executed: 'failed'; readonly effect: Effect; readonly message: string };
 
-/** Runs SQL with its bindings, each passed with its exact type, and reads the whole result. */
-export const execute = (connection: DuckDBConnection, sql: string, bindings: readonly Binding[]): Promise<Executed> =>
+/** Runs rendered SQL with the value of each `?`, each passed with its exact type, and reads the whole result. */
+export const execute = (connection: DuckDBConnection, rendered: Rendered): Promise<Executed> =>
   atBoundary(
     connection.runAndReadAll(
-      sql,
-      Object.fromEntries(bindings.map((binding) => [binding.name, driverValue(binding.param)])),
-      Object.fromEntries(bindings.map((binding) => [binding.name, driverType(binding.param)])),
+      rendered.sql,
+      rendered.params.map((bound) => driverValue(bound)),
+      rendered.params.map((bound) => driverType(bound)),
     ),
   ).then(
     (reader): Executed => ({ executed: 'ok', reader }),
@@ -201,8 +201,7 @@ const declaration = <E extends Effect>(effects: readonly E[], effect: Effect): D
 
 /** Runs a compiled query and reads its result, or the declared effect that failed it. */
 export const run = async <R extends Schema, E extends Effect>(connection: DuckDBConnection, compiled: Compiled<R, E>): Promise<Ran<R, E>> => {
-  const rendered = render(compiled.statement);
-  const executed = await execute(connection, rendered.sql, rendered.bindings);
+  const executed = await execute(connection, render(compiled.statement));
   switch (executed.executed) {
     case 'ok':
       return resultOf(compiled, executed.reader);

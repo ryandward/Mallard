@@ -39,13 +39,15 @@ export const outcomeOf = async <R extends Schema, O extends Order, E extends Eff
   }
 };
 
-/** The SQL a query compiles to, or its compile issues. */
+/** The SQL a query compiles to and the value bound to each `?` in it, in the order the text writes them, or its compile issues. */
 export const sqlOf = <R extends Schema, O extends Order, E extends Effect>(query: Query<R, never, O, E>): unknown => {
   const compiled = compile(query);
   switch (compiled.result) {
     case 'failed':
       return { compiled: 'failed', issues: itemsOf(compiled.issues) };
-    case 'ok':
-      return render(compiled.value.statement).sql;
+    case 'ok': {
+      const rendered = render(compiled.value.statement);
+      return { sql: rendered.sql, values: rendered.params.map((bound) => bound.value) };
+    }
   }
 };

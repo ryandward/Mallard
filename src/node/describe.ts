@@ -42,8 +42,7 @@ export type DescribeIssue =
 type RowType = { readonly row: 'read'; readonly type: Result<DuckType, TypeReadIssue> } | { readonly row: 'unreadable'; readonly message: string };
 
 export const describe = async (connection: DuckDBConnection, origin: Origin): Promise<Result<Described, DescribeIssue>> => {
-  const rendered = render(concat(text(`SELECT ${identifier('r')} FROM (SELECT * FROM `), originDoc(origin), text(`) AS ${identifier('r')} LIMIT 0`)));
-  const row = await execute(connection, rendered.sql, rendered.bindings).then(
+  const row = await execute(connection, render(concat(text(`SELECT ${identifier('r')} FROM (SELECT * FROM `), originDoc(origin), text(`) AS ${identifier('r')} LIMIT 0`)))).then(
     (executed): RowType => {
       switch (executed.executed) {
         case 'ok':

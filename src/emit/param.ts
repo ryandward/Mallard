@@ -1,8 +1,8 @@
 /**
- * A value a query binds instead of writing into its text. A parameter is an object: the same object used
- * twice is one binding, and two objects are two, so composing queries never creates a placeholder without
- * its value or a value without its placeholder. Each carries its exact DuckDB type, which the adapter passes
- * to the driver, so the engine never guesses a type from a JavaScript value.
+ * A value a query binds instead of writing into its text. Wherever a parameter occurs, rendering writes `?`
+ * and lists its value at the same point of the same walk, so composing queries never creates a placeholder
+ * without its value or a value without its placeholder. Each carries its exact DuckDB type, which the adapter
+ * passes to the driver, so the engine never guesses a type from a JavaScript value.
  */
 import type { ScalarValues } from '../types/values.ts';
 

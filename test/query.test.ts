@@ -69,10 +69,14 @@ describe('a query', () => {
     );
     expect([valuesOf(query).map(sqlOf), outcomes]).toEqual([
       [
-        'WITH "r0" AS (SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x" FROM "main"."observations" AS "t"), ' +
-          '"r1" AS (SELECT * FROM "r0" AS "t" WHERE "t"."region" IS NOT NULL), ' +
-          '"r2" AS (SELECT "t"."region" AS "region", count(*) AS "n", avg("t"."x") AS "mean" FROM "r1" AS "t" GROUP BY "t"."region") ' +
-          'SELECT * FROM "r2" AS "t" ORDER BY "t"."n" DESC NULLS LAST, "t"."region" ASC NULLS FIRST LIMIT $p1',
+        {
+          sql:
+            'WITH "r0" AS (SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x" FROM "main"."observations" AS "t"), ' +
+            '"r1" AS (SELECT * FROM "r0" AS "t" WHERE "t"."region" IS NOT NULL), ' +
+            '"r2" AS (SELECT "t"."region" AS "region", count(*) AS "n", avg("t"."x") AS "mean" FROM "r1" AS "t" GROUP BY "t"."region") ' +
+            'SELECT * FROM "r2" AS "t" ORDER BY "t"."n" DESC NULLS LAST, "t"."region" ASC NULLS FIRST LIMIT ?',
+          values: [2n],
+        },
       ],
       [{ ran: 'ok', rows: 2, columns: { region: { result: 'ok', value: ['north', 'east'] }, n: { result: 'ok', value: [2n, 1n] }, mean: { result: 'ok', value: [2, 0.5] } } }],
     ]);
@@ -83,16 +87,20 @@ describe('a query', () => {
     const query = letCte(
       north,
       where(observations, (c) => gt(c('x'), double(2))),
-      (rows) => select(rows, (c) => ({ id: c('id'), half: divide(c('x'), double(2)) })),
+      (rows) => select(rows, (c) => ({ id: c('id'), quarter: divide(c('x'), double(4)) })),
       'materialized',
     );
-    const outcome = await withObservations((connection) => outcomeOf(connection, query, (result) => ({ id: result.column('id'), half: result.column('half') })));
+    const outcome = await withObservations((connection) => outcomeOf(connection, query, (result) => ({ id: result.column('id'), quarter: result.column('quarter') })));
     expect([sqlOf(query), outcome]).toEqual([
-      'WITH "r0" AS (SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x" FROM "main"."observations" AS "t"), ' +
-        '"r1" AS (SELECT * FROM "r0" AS "t" WHERE "t"."x" > $p1), ' +
-        '"r2" AS MATERIALIZED (SELECT * FROM "r1"), ' +
-        '"r3" AS (SELECT "t"."id" AS "id", "t"."x" / $p2 AS "half" FROM "r2" AS "t") SELECT * FROM "r3"',
-      { ran: 'ok', rows: 2, columns: { id: { result: 'ok', value: [2, 4] }, half: { result: 'ok', value: [1.25, 2] } } },
+      {
+        sql:
+          'WITH "r0" AS (SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x" FROM "main"."observations" AS "t"), ' +
+          '"r1" AS (SELECT * FROM "r0" AS "t" WHERE "t"."x" > ?), ' +
+          '"r2" AS MATERIALIZED (SELECT * FROM "r1"), ' +
+          '"r3" AS (SELECT "t"."id" AS "id", "t"."x" / ? AS "quarter" FROM "r2" AS "t") SELECT * FROM "r3"',
+        values: [2, 4],
+      },
+      { ran: 'ok', rows: 2, columns: { id: { result: 'ok', value: [2, 4] }, quarter: { result: 'ok', value: [0.625, 1] } } },
     ]);
   });
 

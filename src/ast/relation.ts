@@ -300,7 +300,7 @@ export const limit = <S extends Schema, F extends symbol, E extends Effect>(orde
     : ok(new Query<S, F, 'limited', E>({ ...ordered.plan, limit: { limit: 'first', count: new Param('BIGINT', count) } }, ordered.output, 'limited', ordered.effects));
 
 /** The CTEs around a relation, as nested lets, outermost first. */
-const insideLets = (lets: readonly LetFrame[], body: RelNode): RelNode => lets.reduceRight<RelNode>((inner, frame) => ({ rel: 'let', frame, body: inner }), body);
+export const insideLets = (lets: readonly LetFrame[], body: RelNode): RelNode => lets.reduceRight<RelNode>((inner, frame) => ({ rel: 'let', frame, body: inner }), body);
 
 /**
  * An ordered query's rows as a set, for a step that does not keep their order: said here, never assumed. An
