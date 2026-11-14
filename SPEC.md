@@ -219,11 +219,12 @@ cumulative).
 - SQL is an immutable **document tree**: text leaves, concatenations, joined lists and parameters. Building
   a query composes documents without copying them, and rendering walks the tree once with `map`, `join` and
   `flatMap`; nothing copies a growing accumulator.
-- **Parameters**: every value becomes a typed parameter, written `?`. Rendering lists each parameter's value
-  at the point of the walk that writes its `?`, so the text and its values come from one walk and cannot
-  disagree; DuckDB 2.0 binds `?` in text order (through CTEs, subqueries, `read_csv(?)` and `LIMIT ?`) and
-  refuses a statement given a value too few or too many. Numbered names (`$p1`) would need a running count,
-  which only a copying fold provides under the rules above. Each value is passed with its DuckDB type.
+- **Parameters**: every value becomes a typed parameter, written `?`. A numbered placeholder (`$1`, `$2`)
+  names a value by its position, and matching values to positions is the library's work: DuckDB 2.0 binds
+  `?` in text order (through CTEs, subqueries, `read_csv(?)` and `LIMIT ?`) and refuses a statement given a
+  value too few or too many. Rendering lists each parameter's value at the point of the walk that writes its
+  `?`, so the text and its values come from one walk and cannot disagree. Each value is passed with its
+  DuckDB type.
 - **Parentheses**: every compound operand is parenthesized, so no expression depends on DuckDB 2.0's operator
   precedence (`src/parser/peg/grammar/statements/expression.gram`).
 - **Quoting**: every identifier is quoted (`"` doubled), including struct field names and union tags inside
