@@ -21,6 +21,7 @@ import {
   type TypeIdFact,
 } from './catalog.ts';
 import { readCasts, type CastProbe, type TryCast } from './casts.ts';
+import { FUNCTION_KINDS, readFunctions, type FunctionKind, type OverloadFact } from './functions.ts';
 import { DUCKDB_TAG, EXCEPTION_SOURCE, readExceptions, type ExceptionFact, type ExceptionsRead } from './exceptions.ts';
 import { readEnumTables, readOtherSourceReturns, readTargetCosts, unread, type ArmCost, type EnumValue, type TargetCosts, type Unread } from './source.ts';
 import { all, andThen, failed, gather, itemsOf, map, ok, type Result } from '../src/types/result.ts';
@@ -457,6 +458,135 @@ export const renderCasts = (lines: readonly CastLines[]): string =>
     '',
   ].join('\n');
 
+/** An overload as the module writes it: `takes -> gives`, parameter types separated by `; `, a variadic one's further arguments last as `...type`. */
+const overloadText = (overload: OverloadFact): string => {
+  const takes = [...overload.parameters, ...(overload.varargs === '' ? [] : [`...${overload.varargs}`])].join('; ');
+  return takes === '' ? `-> ${overload.returns}` : `${takes} -> ${overload.returns}`;
+};
+
+/** The one value every overload of a function agrees on, or why they disagree. */
+const agreed = (name: string, field: string, values: readonly string[]): Result<string, Unread> => {
+  const found = singleOf([...new Set(values)]);
+  switch (found.single) {
+    case 'one':
+      return ok(found.item);
+    case 'none':
+      return failed(unread(field, `${name} has no overloads`));
+    case 'many':
+      return failed(unread(field, `${name}'s overloads disagree: ${[...new Set(values)].join(', ')}`));
+  }
+};
+
+/** A function's overloads, rendered, under its kind and name. */
+interface FunctionLines {
+  readonly kind: FunctionKind;
+  readonly name: string;
+  readonly aliasOf: string;
+  readonly stability: string;
+  readonly sideEffects: string;
+  readonly overloads: readonly string[];
+}
+
+/** The function's overloads all share one kind, read from the first group key; the fields they must agree on are checked. */
+const functionLinesOf = (kind: FunctionKind, overloads: readonly OverloadFact[], key: string): Result<FunctionLines, Unread> =>
+  andThen(agreed(key, 'name', overloads.map((overload) => overload.name)), (name) =>
+    andThen(agreed(key, 'alias_of', overloads.map((overload) => overload.aliasOf)), (aliasOf) =>
+      andThen(agreed(key, 'stability', overloads.map((overload) => overload.stability)), (stability) =>
+        map(agreed(key, 'has_side_effects', overloads.map((overload) => overload.sideEffects)), (sideEffects) => ({
+          kind,
+          name,
+          aliasOf,
+          stability,
+          sideEffects,
+          overloads: overloads.map(overloadText),
+        })),
+      ),
+    ),
+  );
+
+/** Whether an alias has exactly its target's overloads, stability and side effects, so the module can write it as a pointer. */
+const sameAsTarget = (entry: FunctionLines, entries: readonly FunctionLines[]): boolean =>
+  entries.some(
+    (target) =>
+      target.name === entry.aliasOf &&
+      target.stability === entry.stability &&
+      target.sideEffects === entry.sideEffects &&
+      target.overloads.join('\n') === entry.overloads.join('\n'),
+  );
+
+const isPointer = (entry: FunctionLines, entries: readonly FunctionLines[]): boolean => entry.aliasOf !== '' && sameAsTarget(entry, entries);
+
+/** DuckDB's three stabilities, and the module's word for each. */
+const STABILITIES = ['CONSISTENT', 'CONSISTENT_WITHIN_QUERY', 'VOLATILE'] as const;
+
+/** The functions whose stability or side effects are not one DuckDB declares, as unread. */
+const unknownPurity = (entries: readonly FunctionLines[]): readonly Unread[] =>
+  entries.flatMap((entry): readonly Unread[] => [
+    ...(STABILITIES.some((stability) => stability === entry.stability) ? [] : [unread('stability', `${entry.name}: ${entry.stability}`)]),
+    ...(entry.sideEffects === 'true' || entry.sideEffects === 'false' ? [] : [unread('has_side_effects', `${entry.name}: ${entry.sideEffects}`)]),
+  ]);
+
+const nameList = (names: readonly string[]): string => `[${names.map(quoted).join(', ')}]`;
+
+/** Generated path and module name for each kind's functions. */
+const FUNCTION_MODULES: { readonly [K in FunctionKind]: { readonly name: string; readonly path: string } } = {
+  scalar: { name: 'scalar-functions', path: 'src/ast/scalar_functions.generated.ts' },
+  aggregate: { name: 'aggregate-functions', path: 'src/ast/aggregate_functions.generated.ts' },
+  window: { name: 'window-functions', path: 'src/ast/window_functions.generated.ts' },
+};
+
+export const renderFunctions = (kind: FunctionKind, entries: readonly FunctionLines[]): string =>
+  [
+    ...header(`DuckDB ${DUCKDB_TAG}'s ${kind} functions, as \`duckdb_functions()\` declares them.`, FUNCTION_MODULES[kind].name, QUICK),
+    '',
+    '/**',
+    " * Each function's overloads, by name. An overload is written `takes -> gives`: the parameter types DuckDB",
+    ' * declares (templates `T`, `T[]` and `ANY` included), separated by `; `, with a variadic one\'s further',
+    ' * arguments last as `...type`.',
+    ' */',
+    'export const FUNCTIONS = {',
+    ...entries.filter((entry) => !isPointer(entry, entries)).map((entry) => `  ${quoted(entry.name)}: [${entry.overloads.map(quoted).join(', ')}],`),
+    '} as const satisfies { readonly [name: string]: readonly string[] };',
+    '',
+    '/** Functions that are another name for one above, with exactly its overloads, stability and side effects. */',
+    'export const ALIASES = {',
+    ...entries.filter((entry) => isPointer(entry, entries)).map((entry) => `  ${quoted(entry.name)}: ${quoted(entry.aliasOf)},`),
+    '} as const satisfies { readonly [name: string]: string };',
+    '',
+    '/** The functions DuckDB marks CONSISTENT_WITHIN_QUERY: the same result for the same arguments within one query. */',
+    `export const QUERY_STABLE = ${nameList(entries.filter((entry) => entry.stability === 'CONSISTENT_WITHIN_QUERY').map((entry) => entry.name))} as const;`,
+    '',
+    '/** The functions DuckDB marks VOLATILE: a result that can differ from one call to the next. */',
+    `export const VOLATILE = ${nameList(entries.filter((entry) => entry.stability === 'VOLATILE').map((entry) => entry.name))} as const;`,
+    '',
+    '/** The functions DuckDB says have side effects. Every function in none of these lists is CONSISTENT, without side effects. */',
+    `export const SIDE_EFFECTS = ${nameList(entries.filter((entry) => entry.sideEffects === 'true').map((entry) => entry.name))} as const;`,
+    '',
+  ].join('\n');
+
+/** Each kind's functions, grouped by name in the order the catalog lists them. */
+const functionsOfKind = (overloads: readonly OverloadFact[], kind: FunctionKind): Result<readonly FunctionLines[], Unread> =>
+  all([...Map.groupBy(overloads.filter((overload) => overload.kind === kind), (overload) => overload.name)].map(([name, group]) => functionLinesOf(kind, group, `${kind} ${name}`)));
+
+/** One kind's functions as a module, or what kept them from being read. */
+const functionsModuleOf =
+  (kind: FunctionKind) =>
+  (): Promise<string> =>
+    withEngine(async (connection) => {
+      const read = andThen(await readFunctions(connection), (overloads) =>
+        andThen(functionsOfKind(overloads, kind), (entries) => map(noIssues(unknownPurity(entries)), () => entries)),
+      );
+      switch (read.result) {
+        case 'ok':
+          return renderFunctions(kind, read.value);
+        case 'failed':
+          return unreadModule(FUNCTION_MODULES[kind].path, itemsOf(read.issues));
+      }
+    });
+
+/** Each kind's functions module. */
+const FUNCTION_GENERATED: readonly GeneratedModule[] = FUNCTION_KINDS.map((kind) => ({ name: FUNCTION_MODULES[kind].name, path: FUNCTION_MODULES[kind].path, derive: functionsModuleOf(kind) }));
+
 /** No issues, or all of them. */
 const noIssues = (issues: readonly Unread[]): Result<'none', Unread> => {
   const gathered = gather(issues);
@@ -502,6 +632,7 @@ export const MODULES: readonly GeneratedModule[] = [
   { name: 'types', path: 'src/types/catalog.generated.ts', derive: typesModule },
   { name: 'operators', path: 'src/ast/operators.generated.ts', derive: operatorsModule },
   { name: 'type-ids', path: 'src/node/type_ids.generated.ts', derive: typeIdsModule },
+  ...FUNCTION_GENERATED,
 ];
 
 /** The modules whose probes take long enough that only the drift project derives them again. */
