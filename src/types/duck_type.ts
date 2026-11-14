@@ -127,7 +127,11 @@ export const foldedName = (name: string): string => name.replace(/[A-Z]/gu, (let
 
 /** Each set of names that fold to the same key, as the names joined, once per set. */
 export const collisions = (names: readonly string[], key: (name: string) => string): readonly string[] =>
-  [...Map.groupBy(names, key).values()].filter((group) => group.length > 1).map((group) => group.join(', '));
+  Map.groupBy(names, key)
+    .values()
+    .filter((group) => group.length > 1)
+    .map((group) => group.join(', '))
+    .toArray();
 
 export const scalar = <K extends ScalarKind>(kind: K): ScalarType<K> => ({ type: 'scalar', kind });
 

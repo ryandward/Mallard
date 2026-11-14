@@ -142,7 +142,7 @@ export const OPERATOR_NAMES: readonly { readonly operator: string; readonly name
 
 /** The facts grouped into table rows by their left operand's kind, in the order the kinds first appear. */
 const rowsByLeft = (facts: readonly OperatorFact[]): readonly { readonly key: string; readonly values: readonly OperatorFact[] }[] =>
-  [...new Set(facts.map((fact) => fact.left))].map((key) => ({ key, values: facts.filter((fact) => fact.left === key) }));
+  [...Map.groupBy(facts, (fact) => fact.left)].map(([key, values]) => ({ key, values }));
 
 const renderOperatorTable = (name: string, table: string, operator: string, facts: readonly OperatorFact[]): readonly string[] => {
   const rows = rowsByLeft(facts);

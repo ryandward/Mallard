@@ -14,6 +14,5 @@ export const withEngine = async <T>(use: (connection: DuckDBConnection) => Promi
   });
 };
 
-/** Each item's work, one after another, in the order of the items. */
-export const inOrder = <T, R>(items: readonly T[], each: (item: T) => Promise<R>): Promise<readonly R[]> =>
-  items.reduce<Promise<readonly R[]>>(async (done, item) => [...(await done), await each(item)], Promise.resolve([]));
+/** Each item's work, one after another, in the order of the items: `Array.fromAsync` awaits each before the next. */
+export const inOrder = <T, R>(items: readonly T[], each: (item: T) => Promise<R>): Promise<readonly R[]> => Array.fromAsync(items, each);

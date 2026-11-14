@@ -21,16 +21,33 @@ export const itemsOf = <T>(items: NonEmpty<T>): readonly T[] => [items.first, ..
 /** A list that may be empty, as a non-empty list or the absence of any item. */
 export type Gathered<T> = { readonly gathered: 'none' } | { readonly gathered: 'some'; readonly items: NonEmpty<T> };
 
-/** Gathers a list into a non-empty one, or says it was empty. */
-export const gather = <T>(items: readonly T[]): Gathered<T> =>
-  items.reduce<Gathered<T>>((gathered, item) => {
-    switch (gathered.gathered) {
-      case 'none':
-        return { gathered: 'some', items: { first: item, rest: [] } };
-      case 'some':
-        return { gathered: 'some', items: { first: gathered.items.first, rest: [...gathered.items.rest, item] } };
-    }
-  }, { gathered: 'none' });
+/** The first of some boxed items, or none. */
+type First<T> = { readonly first: 'none' } | { readonly first: 'found'; readonly box: { readonly item: T } };
+
+/**
+ * Gathers a list into a non-empty one, or says it was empty, in time linear in its length. Each item is boxed
+ * in an object of its own, so the first is told apart from the rest by identity, even among equal items.
+ */
+export const gather = <T>(items: readonly T[]): Gathered<T> => {
+  const boxes = items.map((item) => ({ item }));
+  const found = boxes.values().reduce<First<T>>((sofar, box) => (sofar.first === 'none' ? { first: 'found', box } : sofar), { first: 'none' });
+  switch (found.first) {
+    case 'none':
+      return { gathered: 'none' };
+    case 'found':
+      return {
+        gathered: 'some',
+        items: {
+          first: found.box.item,
+          rest: boxes
+            .values()
+            .filter((box) => box !== found.box)
+            .map((box) => box.item)
+            .toArray(),
+        },
+      };
+  }
+};
 
 /** The issues a result holds, none for a value. */
 export const issuesOf = <V, I>(result: Result<V, I>): readonly I[] => {
@@ -63,8 +80,8 @@ export const all = <V, I>(results: readonly Result<V, I>[]): Result<readonly V[]
   }
 };
 
-/** The value of a result made from the value of another, or the first's issues. */
-export const andThen = <V, W, I>(result: Result<V, I>, next: (value: V) => Result<W, I>): Result<W, I> => {
+/** The value of a result made from the value of another, or the first's issues; the two may fail for different reasons. */
+export const andThen = <V, W, I, J>(result: Result<V, I>, next: (value: V) => Result<W, J>): Result<W, I | J> => {
   switch (result.result) {
     case 'ok':
       return next(result.value);

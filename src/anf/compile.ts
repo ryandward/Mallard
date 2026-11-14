@@ -208,7 +208,7 @@ const lower = (node: RelNode, environment: Environment, next: number): Lowered =
         case 'in-scope':
           return { bindings: [], from: text(identifier(bound.name)), issues: [], next };
         case 'free':
-          return { bindings: [], from: text(identifier('free')), issues: [{ issue: 'free-binder', binder: node.binder.toString() }], next };
+          return { bindings: [], from: text(identifier(node.binder.toString())), issues: [], next };
       }
     }
     case 'where': {
@@ -309,10 +309,46 @@ const LOWER_PLAN: { readonly [K in Order]: (plan: PlanOf[K]) => Written } = {
   },
 };
 
+const NONE: ReadonlySet<symbol> = new Set();
+
+/** The binders a CTE frame's body refers to, less the one the frame binds, joined with those its definition refers to. */
+const freeAround = (frame: LetFrame, body: ReadonlySet<symbol>): ReadonlySet<symbol> => freeIn(frame.definition).union(body.difference(new Set([frame.binder])));
+
+/** The CTE binders a relation refers to and does not bind. */
+const freeIn = (node: RelNode): ReadonlySet<symbol> => {
+  switch (node.rel) {
+    case 'source':
+      return NONE;
+    case 'cte':
+      return new Set([node.binder]);
+    case 'where':
+    case 'select':
+    case 'group':
+      return freeIn(node.from);
+    case 'first-rows':
+      return freeInPlan(node.plan);
+    case 'let':
+      return freeAround(node.frame, freeIn(node.body));
+  }
+};
+
+const freeInPlan = (plan: OrderedPlan): ReadonlySet<symbol> => plan.lets.reduceRight((inner, frame) => freeAround(frame, inner), freeIn(plan.from));
+
+/** How a plan of each order state reports the binders it leaves free. */
+const FREE_IN_PLAN: { readonly [K in Order]: (plan: PlanOf[K]) => ReadonlySet<symbol> } = {
+  unordered: freeIn,
+  ordered: freeInPlan,
+  limited: freeInPlan,
+};
+
 /** Compiles a query with no free CTE binders. */
 export const compile = <R extends Schema, O extends Order, E extends Effect>(query: Query<R, never, O, E>): Result<Compiled<R, E>, CompileIssue> => {
   const lowered = LOWER_PLAN[query.order](query.plan);
-  const issues = gather(lowered.issues);
+  const free = FREE_IN_PLAN[query.order](query.plan)
+    .values()
+    .map((binder): CompileIssue => ({ issue: 'free-binder', binder: binder.toString() }))
+    .toArray();
+  const issues = gather([...free, ...lowered.issues]);
   switch (issues.gathered) {
     case 'none':
       return ok({ statement: lowered.doc, output: query.output, effects: query.effects });
