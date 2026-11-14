@@ -9,6 +9,7 @@
   "scripts": {
     "typecheck": "tsc -p .",
     "test": "vitest run --project unit",
+    "test:drift": "vitest run --project drift",
     "test:e2e": "vitest run --project e2e",
     "generate": "node scripts/generate.ts"
   },

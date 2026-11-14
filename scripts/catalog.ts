@@ -5,7 +5,7 @@
  * compares them with what is committed, so a different engine fails the tests instead of drifting.
  */
 import * as nodeApi from '@duckdb/node-api';
-import { DuckDBTypeId, type DuckDBConnection, type DuckDBResultReader } from '@duckdb/node-api';
+import { DuckDBInstance, DuckDBTypeId, type DuckDBConnection, type DuckDBResultReader } from '@duckdb/node-api';
 import { BinderException } from '../src/node/exceptions.generated.ts';
 import { atBoundary } from '../src/node/engine_error.ts';
 
@@ -56,6 +56,19 @@ const textOf = (cell: Cell): string => {
   }
 };
 
+/** Opens an in-memory engine for the length of `use`, and closes it however `use` ends. */
+export const withEngine = async <T>(use: (connection: DuckDBConnection) => Promise<T>): Promise<T> => {
+  const instance = await DuckDBInstance.create(':memory:');
+  const connection = await instance.connect();
+  return use(connection).finally(() => {
+    connection.closeSync();
+    instance.closeSync();
+  });
+};
+
+/** The `answer` column of a result, its rows' text joined by newlines. */
+export const answerColumn = (reader: DuckDBResultReader): string => cellsOf(reader, 'answer').map(textOf).join('\n');
+
 /** What the engine answered a probe: its text, or the binder's refusal in its own words. */
 export type Answer = { readonly answer: 'value'; readonly text: string } | { readonly answer: 'refused'; readonly message: string };
 
@@ -65,7 +78,7 @@ export type Answer = { readonly answer: 'value'; readonly text: string } | { rea
  */
 export const ask = (connection: DuckDBConnection, sql: string): Promise<Answer> =>
   atBoundary(connection.runAndReadAll(sql)).then(
-    (reader): Answer => ({ answer: 'value', text: cellsOf(reader, 'answer').map(textOf).join('\n') }),
+    (reader): Answer => ({ answer: 'value', text: answerColumn(reader) }),
     (failure: unknown): Answer => {
       if (failure instanceof BinderException) {
         return { answer: 'refused', message: failure.message };

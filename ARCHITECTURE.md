@@ -55,6 +55,18 @@ Every generator prints its module; the module is committed; a drift test regener
 difference, as the existing four do. Probes too slow for every test run (resolution checks, effect grids) run in
 a test project of their own, as the CSV suite does.
 
+**What the cast probes found in DuckDB 2.0,** each now a fact in `casts.generated.ts`:
+
+- `TRY_CAST` from BIGNUM to any integer kind is not marked fallible: a value it refuses raises an INTERNAL
+  error, and the database is invalidated for every connection until it is restarted. It refuses 2^64 into
+  HUGEINT, which holds it. A plain `CAST` of the same values fails cleanly, with OUT_OF_RANGE.
+- `CAST` of an infinite TIMESTAMP WITH TIME ZONE to TIME WITH TIME ZONE gives NULL without raising, so a cast
+  can turn a value into NULL.
+- 43 implicit casts can fail at run time: DATE to every timestamp kind, TIMESTAMP to the zoned and
+  nanosecond kinds, FLOAT and DOUBLE to BIGNUM, and VARIANT to almost anything.
+- Casts between zoned and unzoned kinds depend on the session's time zone. The probes set it to UTC, so the
+  facts are the same on every machine; under another zone, such a cast can fail where UTC's does not.
+
 **Why resolution is a rule, not a table.** Enumerating every argument tuple the implicit casts allow is
 5,263,449 engine probes, about 43 minutes at half a millisecond each; eight high-arity functions account for
 most of it (`to_aggregate_state` with five arguments alone is 1,620,000), and a table that size could not be a

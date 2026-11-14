@@ -4,53 +4,235 @@
  * Do not edit.
  */
 
-/** A failure DuckDB reported, parsed from the opening of its message into the class of its type. */
-export class DuckDBException extends Error {}
+/** A type of failure DuckDB reports, by its `ExceptionType` enumerator. */
+export type ExceptionType = 'INVALID' | 'OUT_OF_RANGE' | 'CONVERSION' | 'UNKNOWN_TYPE' | 'DECIMAL' | 'MISMATCH_TYPE' | 'DIVIDE_BY_ZERO' | 'OBJECT_SIZE' | 'INVALID_TYPE' | 'SERIALIZATION' | 'TRANSACTION' | 'NOT_IMPLEMENTED' | 'EXPRESSION' | 'CATALOG' | 'PARSER' | 'BINDER' | 'PLANNER' | 'SCHEDULER' | 'EXECUTOR' | 'CONSTRAINT' | 'INDEX' | 'STAT' | 'CONNECTION' | 'SYNTAX' | 'SETTINGS' | 'OPTIMIZER' | 'NULL_POINTER' | 'IO' | 'INTERRUPT' | 'FATAL' | 'INTERNAL' | 'INVALID_INPUT' | 'OUT_OF_MEMORY' | 'PERMISSION' | 'PARAMETER_NOT_RESOLVED' | 'PARAMETER_NOT_ALLOWED' | 'DEPENDENCY' | 'MISSING_EXTENSION' | 'HTTP' | 'AUTOLOAD' | 'SEQUENCE' | 'INVALID_CONFIGURATION' | 'DATA_CORRUPTION' | 'RESOURCE_IN_USE';
 
-export class InvalidException extends DuckDBException {}
-export class OutOfRangeException extends DuckDBException {}
-export class ConversionException extends DuckDBException {}
-export class UnknownTypeException extends DuckDBException {}
-export class DecimalException extends DuckDBException {}
-export class MismatchTypeException extends DuckDBException {}
-export class DivideByZeroException extends DuckDBException {}
-export class ObjectSizeException extends DuckDBException {}
-export class InvalidTypeException extends DuckDBException {}
-export class SerializationException extends DuckDBException {}
-export class TransactionException extends DuckDBException {}
-export class NotImplementedException extends DuckDBException {}
-export class ExpressionException extends DuckDBException {}
-export class CatalogException extends DuckDBException {}
-export class ParserException extends DuckDBException {}
-export class BinderException extends DuckDBException {}
-export class PlannerException extends DuckDBException {}
-export class SchedulerException extends DuckDBException {}
-export class ExecutorException extends DuckDBException {}
-export class ConstraintException extends DuckDBException {}
-export class IndexException extends DuckDBException {}
-export class StatException extends DuckDBException {}
-export class ConnectionException extends DuckDBException {}
-export class SyntaxException extends DuckDBException {}
-export class SettingsException extends DuckDBException {}
-export class OptimizerException extends DuckDBException {}
-export class NullPointerException extends DuckDBException {}
-export class IoException extends DuckDBException {}
-export class InterruptException extends DuckDBException {}
-export class FatalException extends DuckDBException {}
-export class InternalException extends DuckDBException {}
-export class InvalidInputException extends DuckDBException {}
-export class OutOfMemoryException extends DuckDBException {}
-export class PermissionException extends DuckDBException {}
-export class ParameterNotResolvedException extends DuckDBException {}
-export class ParameterNotAllowedException extends DuckDBException {}
-export class DependencyException extends DuckDBException {}
-export class MissingExtensionException extends DuckDBException {}
-export class HttpException extends DuckDBException {}
-export class AutoloadException extends DuckDBException {}
-export class SequenceException extends DuckDBException {}
-export class InvalidConfigurationException extends DuckDBException {}
-export class DataCorruptionException extends DuckDBException {}
-export class ResourceInUseException extends DuckDBException {}
+/** A failure DuckDB reported, parsed from the opening of its message into the class of its type. */
+export abstract class DuckDBException extends Error {
+  /** The type DuckDB gave the failure. */
+  abstract get type(): ExceptionType;
+}
+
+export class InvalidException extends DuckDBException {
+  override get type(): 'INVALID' {
+    return 'INVALID';
+  }
+}
+export class OutOfRangeException extends DuckDBException {
+  override get type(): 'OUT_OF_RANGE' {
+    return 'OUT_OF_RANGE';
+  }
+}
+export class ConversionException extends DuckDBException {
+  override get type(): 'CONVERSION' {
+    return 'CONVERSION';
+  }
+}
+export class UnknownTypeException extends DuckDBException {
+  override get type(): 'UNKNOWN_TYPE' {
+    return 'UNKNOWN_TYPE';
+  }
+}
+export class DecimalException extends DuckDBException {
+  override get type(): 'DECIMAL' {
+    return 'DECIMAL';
+  }
+}
+export class MismatchTypeException extends DuckDBException {
+  override get type(): 'MISMATCH_TYPE' {
+    return 'MISMATCH_TYPE';
+  }
+}
+export class DivideByZeroException extends DuckDBException {
+  override get type(): 'DIVIDE_BY_ZERO' {
+    return 'DIVIDE_BY_ZERO';
+  }
+}
+export class ObjectSizeException extends DuckDBException {
+  override get type(): 'OBJECT_SIZE' {
+    return 'OBJECT_SIZE';
+  }
+}
+export class InvalidTypeException extends DuckDBException {
+  override get type(): 'INVALID_TYPE' {
+    return 'INVALID_TYPE';
+  }
+}
+export class SerializationException extends DuckDBException {
+  override get type(): 'SERIALIZATION' {
+    return 'SERIALIZATION';
+  }
+}
+export class TransactionException extends DuckDBException {
+  override get type(): 'TRANSACTION' {
+    return 'TRANSACTION';
+  }
+}
+export class NotImplementedException extends DuckDBException {
+  override get type(): 'NOT_IMPLEMENTED' {
+    return 'NOT_IMPLEMENTED';
+  }
+}
+export class ExpressionException extends DuckDBException {
+  override get type(): 'EXPRESSION' {
+    return 'EXPRESSION';
+  }
+}
+export class CatalogException extends DuckDBException {
+  override get type(): 'CATALOG' {
+    return 'CATALOG';
+  }
+}
+export class ParserException extends DuckDBException {
+  override get type(): 'PARSER' {
+    return 'PARSER';
+  }
+}
+export class BinderException extends DuckDBException {
+  override get type(): 'BINDER' {
+    return 'BINDER';
+  }
+}
+export class PlannerException extends DuckDBException {
+  override get type(): 'PLANNER' {
+    return 'PLANNER';
+  }
+}
+export class SchedulerException extends DuckDBException {
+  override get type(): 'SCHEDULER' {
+    return 'SCHEDULER';
+  }
+}
+export class ExecutorException extends DuckDBException {
+  override get type(): 'EXECUTOR' {
+    return 'EXECUTOR';
+  }
+}
+export class ConstraintException extends DuckDBException {
+  override get type(): 'CONSTRAINT' {
+    return 'CONSTRAINT';
+  }
+}
+export class IndexException extends DuckDBException {
+  override get type(): 'INDEX' {
+    return 'INDEX';
+  }
+}
+export class StatException extends DuckDBException {
+  override get type(): 'STAT' {
+    return 'STAT';
+  }
+}
+export class ConnectionException extends DuckDBException {
+  override get type(): 'CONNECTION' {
+    return 'CONNECTION';
+  }
+}
+export class SyntaxException extends DuckDBException {
+  override get type(): 'SYNTAX' {
+    return 'SYNTAX';
+  }
+}
+export class SettingsException extends DuckDBException {
+  override get type(): 'SETTINGS' {
+    return 'SETTINGS';
+  }
+}
+export class OptimizerException extends DuckDBException {
+  override get type(): 'OPTIMIZER' {
+    return 'OPTIMIZER';
+  }
+}
+export class NullPointerException extends DuckDBException {
+  override get type(): 'NULL_POINTER' {
+    return 'NULL_POINTER';
+  }
+}
+export class IoException extends DuckDBException {
+  override get type(): 'IO' {
+    return 'IO';
+  }
+}
+export class InterruptException extends DuckDBException {
+  override get type(): 'INTERRUPT' {
+    return 'INTERRUPT';
+  }
+}
+export class FatalException extends DuckDBException {
+  override get type(): 'FATAL' {
+    return 'FATAL';
+  }
+}
+export class InternalException extends DuckDBException {
+  override get type(): 'INTERNAL' {
+    return 'INTERNAL';
+  }
+}
+export class InvalidInputException extends DuckDBException {
+  override get type(): 'INVALID_INPUT' {
+    return 'INVALID_INPUT';
+  }
+}
+export class OutOfMemoryException extends DuckDBException {
+  override get type(): 'OUT_OF_MEMORY' {
+    return 'OUT_OF_MEMORY';
+  }
+}
+export class PermissionException extends DuckDBException {
+  override get type(): 'PERMISSION' {
+    return 'PERMISSION';
+  }
+}
+export class ParameterNotResolvedException extends DuckDBException {
+  override get type(): 'PARAMETER_NOT_RESOLVED' {
+    return 'PARAMETER_NOT_RESOLVED';
+  }
+}
+export class ParameterNotAllowedException extends DuckDBException {
+  override get type(): 'PARAMETER_NOT_ALLOWED' {
+    return 'PARAMETER_NOT_ALLOWED';
+  }
+}
+export class DependencyException extends DuckDBException {
+  override get type(): 'DEPENDENCY' {
+    return 'DEPENDENCY';
+  }
+}
+export class MissingExtensionException extends DuckDBException {
+  override get type(): 'MISSING_EXTENSION' {
+    return 'MISSING_EXTENSION';
+  }
+}
+export class HttpException extends DuckDBException {
+  override get type(): 'HTTP' {
+    return 'HTTP';
+  }
+}
+export class AutoloadException extends DuckDBException {
+  override get type(): 'AUTOLOAD' {
+    return 'AUTOLOAD';
+  }
+}
+export class SequenceException extends DuckDBException {
+  override get type(): 'SEQUENCE' {
+    return 'SEQUENCE';
+  }
+}
+export class InvalidConfigurationException extends DuckDBException {
+  override get type(): 'INVALID_CONFIGURATION' {
+    return 'INVALID_CONFIGURATION';
+  }
+}
+export class DataCorruptionException extends DuckDBException {
+  override get type(): 'DATA_CORRUPTION' {
+    return 'DATA_CORRUPTION';
+  }
+}
+export class ResourceInUseException extends DuckDBException {
+  override get type(): 'RESOURCE_IN_USE' {
+    return 'RESOURCE_IN_USE';
+  }
+}
 
 /** How a message of each type opens, and the class a failure of that type is parsed into. */
 export interface ExceptionEntry {
