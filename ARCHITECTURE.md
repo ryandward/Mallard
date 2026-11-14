@@ -1,0 +1,227 @@
+# Mallard: the target architecture
+
+This is the design Mallard moves to. SPEC.md describes what is built today. Every statement here about DuckDB
+was checked against the pinned engine (`@duckdb/node-api` 2.0.0-r.1, v2.0.0) or its source at tag `v2.0.0`
+when this was written; where something is a design choice rather than a fact, it says so.
+
+## 1. Thesis
+
+Mallard is a compiler. It takes query values written in TypeScript and produces DuckDB 2.0 SQL that is already
+in a stated normal form. Three parts, each with one authority:
+
+1. **The language surface** (what DuckDB 2.0 accepts, and what each construct returns) is generated from
+   DuckDB: its catalog, its engine's own answers, and its source. Nothing in it is written by hand.
+2. **Well-formedness** (DuckDB's binder rules) is a set of laws. Each law is encoded in the types and proven by
+   a negative type test, so an ill-formed query does not compile.
+3. **The SQL** (which relations are bound, fused, shared or materialized) is decided by Mallard's optimizer over
+   an A-normal-form IR, under laws of purity and sharing, and every compiled query is checked against the
+   normal form those laws define.
+
+Where Mallard's types meet the live engine, a contract is checked once: the catalog going in, the result coming
+out.
+
+## 2. What changes from today
+
+| Today | Target | Why |
+|---|---|---|
+| `letCte(binder, definition, body)` and the `Free` type parameter | Removed. Relations are closed values; sharing is JavaScript identity, found by the compiler | Caller-made binders caused the reused-symbol hole and TypeScript's inference failures on crossing CTEs. A closed value cannot be read out of scope |
+| `table(name, columns)`, a schema claim nothing checks | Table modules generated from a database's catalog, and a catalog contract checked inside the query's transaction | An unchecked claim let a column the query never projects change its result silently |
+| Operator and aggregate tables generated; functions to be added slice by slice | The whole function surface generated from `duckdb_functions()`, with overloads resolved by the engine | No feature slices: windows, list functions and the rest come from the same tables |
+| One CTE per step; optimization left to DuckDB | An ANF IR with optimizer passes and a normal form | Mallard decides binding, fusion and sharing before anything runs |
+| Seven runtime scope checks, one reachable from typed code | Type laws with negative tests; the checks become an IR verifier run between passes | Ill-formed queries are unrepresentable for typed callers, and an optimizer bug cannot emit ill-scoped SQL |
+
+Kept as they are: DuckType descriptors and value parsers, `?` parameters and the document renderer, the result
+contract, effects recognized by exception class, `describe` and `expect`, and `mallard/unsafe`.
+
+## 3. Sources of truth
+
+| Fact | Source, as verified | Generated into |
+|---|---|---|
+| Scalar kinds and parameterized types | `duckdb_types()`; `LogicalTypeId` in `types.hpp` | `catalog.generated.ts` (exists) |
+| Implicit casts | `can_cast_implicitly(source, target)`, the engine's `CastRules::ImplicitCast` as a function: INTEGER to BIGINT and DATE to TIMESTAMP are implicit, BIGINT to INTEGER and VARCHAR to INTEGER are not | `casts.generated.ts` |
+| Explicit casts, and whether one can fail | Whether `TRY_CAST(NULL::A AS B)` binds; failure found by casting each source kind's boundary values, which the generator finds by asking the engine | `casts.generated.ts` |
+| Functions | `duckdb_functions()`: 1,672 scalar overloads (784 names), 1,168 aggregate (79), 13 window, 140 macros, 168 table functions; `parameter_types` with templates (`T`, `T[]`, `ANY`), `return_type`, `varargs`, `stability`, `has_side_effects` | `functions.generated.ts` |
+| Overload resolution | The engine itself: `typeof(f(NULL::K1, ...))` over the closed set of kinds | `functions.generated.ts` |
+| Purity | `stability`: CONSISTENT, CONSISTENT_WITHIN_QUERY (13 scalar functions), VOLATILE (19 overloads); `has_side_effects` (`random`, `gen_random_uuid`, `nextval`, `error`, ...) | `functions.generated.ts` |
+| The SQL AST | `src/include/duckdb/storage/serialization/*.json` at v2.0.0: 19 expression classes, 9 query nodes (select, set operation, CTE, recursive CTE, insert, update, delete, merge, copy), 9 table references, 5 result modifiers | `sql_ast.generated.ts` |
+| Whether emitted SQL means what Mallard built | `json_serialize_sql(sql)`, DuckDB's own parse tree of Mallard's text | tests |
+| Exception classes | `EXCEPTION_MAP` in `exception.cpp` | `exceptions.generated.ts` (exists) |
+| Client type ids | `@duckdb/node-api` | `type_ids.generated.ts` (exists) |
+| A database's tables | `duckdb_columns()` (types, `is_nullable`); `duckdb_constraints()` (NOT NULL, PRIMARY KEY, UNIQUE) | per-project table modules |
+
+Every generator prints its module; the module is committed; a drift test regenerates it and fails on any
+difference, as the existing four do.
+
+**What is not data anywhere, stated plainly:**
+
+- **Binder rules.** Which clauses a window function needs, which frames are valid, where an aggregate may appear:
+  these are C++ in DuckDB's binder, not rows in a catalog. Mallard states each as a law, cites the binder source
+  it mirrors, and checks it against the engine with generated probes. This is the one part that is written,
+  not generated.
+- **Which inputs make a function raise.** The catalog says nothing about failure. Effects are derived by probing
+  boundary values; run-time recognition of undeclared effects stays as the backstop, so an effect no probe found
+  comes back as `broke-contract`, never silently.
+- **Templated signatures over nested types** (`T[]`, structs) range over infinitely many types. They are
+  generated as symbolic rules from `parameter_types` and checked by sampled probes, not enumerated.
+- **Bind-time constant parameters** (date part names, struct field keys, format strings) are found by probing: a
+  NULL constant is refused, a sample constant is accepted. Their value domains come from DuckDB's source enums
+  where it has one.
+- **Macros** declare no return type; they are typed by probing, like any function.
+
+## 4. The pipeline
+
+```
+ DuckDB 2.0: engine (catalog, can_cast_implicitly, typeof), source at v2.0.0, node-api
+        |  scripts/ generators: print, commit, drift-test
+        v
+ generated surface: kinds, casts, functions (resolution, purity, effects), SQL AST, exceptions, type ids
+        |                                            a database's catalog
+        |                                                   |  catalog generator
+        v                                                   v
+ typed front end: laws in the types  <---------  generated table modules (declared columns)
+        |  callers build
+        v
+ query DAG: immutable expression and relation nodes, shared by identity
+        |  reify: use counts, purity, determinism, hash-consing
+        v
+ ANF IR: one binding per relation and per non-trivial expression
+        |  passes, each followed by the IR verifier:
+        |  dead bindings, CSE, linear inlining, block fusion, sharing decisions
+        v
+ SELECT blocks, as nodes of the generated SQL AST
+        |  emit: document tree, ? parameters
+        v
+ SQL text and its values
+        |  run, in one transaction:
+        |  catalog contract, execute, result contract, per-column parse
+        v
+ a typed result, or a named outcome
+```
+
+## 5. The front end: laws in the types
+
+| Law | The DuckDB fact behind it | Encoding | State |
+|---|---|---|---|
+| Row-scope isolation | A column belongs to the FROM it is read from | A rank-2 owner type per callback | Built; negative tests |
+| Grouping and levels | A grouped projection reads only keys and aggregates | A rank-2 group type and the level lattice | Built; negative tests |
+| Closed relations | (Mallard's own) | No binders: a relation value has no free variables, so any use of it is in scope | Replaces `letCte` and `Free` |
+| Non-empty outputs | `SELECT` with an empty list is a parser error ("SELECT clause without selection list") | A record with no keys is a type error | Encoding verified |
+| Folded uniqueness | DuckDB resolves a name to the first column that matches it under ASCII case folding, quoted and qualified alike: `SELECT t."A" FROM (SELECT 1 AS "a", 2 AS "A") AS t` returns 1 | An ASCII fold as a tail-recursive template literal type (TypeScript's `Lowercase` folds all of Unicode; DuckDB folds ASCII only); keys remapped by their fold, so two names that fold together merge, and a merged key is the error | Encoding verified (below) |
+| Argument kinds | Overload resolution with implicit casts | One generic function per SQL function, its result an indexed access into the generated resolution table (L508 forbids overload sets) | Built for operators; functions to generate |
+| Order states | SQL does not carry a subquery's order outward | The `Order` parameter | Built |
+| Tables | The catalog | Generated modules whose declared columns are the catalog contract | To build |
+
+The folded-uniqueness encoding was measured through the TypeScript compiler API at the pan-cancer file's width:
+20,532 lowercase names check in 1.7 s, and one injected `GENE_17` beside `gene_17` is caught in 1.4 s. When every
+one of 20,532 names has a capital, every name takes the character-by-character fold, and TypeScript stops at its
+instantiation limit (TS2589) after 6.6 s. That refuses the record rather than passing it, so the law fails closed,
+but a projection that wide with mixed-case names cannot be written. Tables never need the law: `CREATE TABLE`
+refuses a folded duplicate ("Column with name "A" already exists!"). It guards the records a caller writes.
+
+With these laws in the types, the runtime scope pass stops being anyone's defense. It becomes the IR verifier
+(section 7), which checks the same laws on the IR after every optimizer pass. A failure there is a Mallard bug
+or a caller in plain JavaScript, never a typed caller's mistake.
+
+## 6. The query DAG
+
+- **Nodes are immutable, and JavaScript identity is sharing.** `const base = where(t, p)` read twice is one node
+  read twice. JavaScript's `const` is Mallard's `let`; the compiler, not the caller, decides where SQL binds it.
+- **Value semantics.** An expression is one value: `const r = random()` read twice is one number twice; two calls
+  are two numbers. A relation is one set of rows: a shared relation is the same rows in every use, even when it
+  calls `random()` or takes the first rows of an order with ties.
+- **Purity,** per node, bottom-up, from the generated stability and side effects: pure (CONSISTENT), stable for
+  the query (CONSISTENT_WITHIN_QUERY), or volatile (VOLATILE, or any side effect).
+- **Determinism of relations.** ORDER BY with LIMIT is deterministic only when its keys are total, meaning a
+  PRIMARY KEY or a UNIQUE NOT NULL column is among them (known from `duckdb_constraints()`). Otherwise ties make
+  it nondeterministic.
+- **Hash-consing.** Structurally equal pure nodes are one node, which is how common subexpressions are found.
+  Volatile nodes are equal only by identity.
+
+## 7. The ANF IR and its passes
+
+Every relation node and every non-trivial expression gets a binding, in topological order, carrying its use
+count, purity, determinism, effects and type. Each pass rewrites the IR, and the verifier checks the laws of
+section 5 after it.
+
+1. **Dead bindings.** Remove every binding no result reaches. A SELECT has no side effects; the statements of
+   phase 3 keep theirs.
+2. **Common subexpressions.** Merge structurally equal pure bindings, relations and expressions alike.
+3. **Linear inlining.** Substitute every binding used once into its consumer, whatever its purity: it is
+   evaluated once either way.
+4. **Block fusion.** Compose operators into SELECT blocks by the algebra below. A projection is substituted into
+   its consumer only where every item it duplicates is pure; a volatile item stays bound.
+5. **Sharing.** A binding used two or more times becomes a WITH entry. A pure, deterministic one gets no hint:
+   the WITH keeps the text linear in the size of the DAG, and DuckDB may inline or materialize it, both correct.
+   A volatile, side-effecting or nondeterministic one is MATERIALIZED. That is required, not tuning: DuckDB 2.0
+   inlines a CTE read once, and may inline one read several times when it is cheap or read under a LIMIT
+   (`src/optimizer/cte_inlining.cpp`), which would evaluate it twice.
+6. **Expression sharing.** A shared non-trivial expression is computed once, in the projection of the block below
+   its consumers. A volatile one must be.
+
+**The block algebra.** A SELECT block's clauses run in a fixed order: FROM, WHERE, GROUP BY, HAVING, WINDOW,
+QUALIFY, SELECT, DISTINCT, ORDER BY, LIMIT. An operator applied to a block fuses into it only where that order
+allows:
+
+| Operator on a block | Fuses into | When the block has |
+|---|---|---|
+| filter | WHERE | no grouping, window, DISTINCT or LIMIT |
+| filter | HAVING | grouping, but no window, DISTINCT or LIMIT |
+| filter | QUALIFY | windows, but no DISTINCT or LIMIT |
+| projection | SELECT, by substitution | only pure items to duplicate |
+| grouping | GROUP BY | no grouping, window, DISTINCT or LIMIT |
+| window | the block's windows | no DISTINCT or LIMIT |
+| distinct | DISTINCT | no ORDER BY or LIMIT |
+| order, limit | ORDER BY, LIMIT | anything; they close the block |
+
+Anything else starts a new block that reads the old one in FROM, inline when the old one is used once and as a
+WITH entry when it is shared.
+
+**The normal form,** checked by a test on every compiled query:
+
+- every binding is used;
+- every WITH entry is read at least twice;
+- every MATERIALIZED entry is volatile, side-effecting or nondeterministic;
+- no two adjacent blocks would fuse under the algebra;
+- no pure non-trivial expression is computed twice in one block;
+- the text parses, under `json_serialize_sql`, to exactly the AST Mallard built.
+
+"Optimal" means this normal form. Join order and physical plans stay with DuckDB, because only the engine has
+statistics.
+
+**Correctness.** Today's lowering (one CTE per node, nothing rewritten) stays in the codebase as the reference
+semantics. Differential tests generate random query DAGs over random tables, run both lowerings, and compare the
+results.
+
+## 8. Contracts at the engine boundary
+
+- **The catalog contract, going in.** Every table a query reads carries its declared columns. `run` opens a
+  transaction, checks those columns against `duckdb_columns()` and `duckdb_constraints()` (names, types,
+  nullability), runs the query, and commits. DuckDB 2.0's catalog is transactional: inside the transaction a
+  concurrent `ALTER TABLE` stays invisible and the query binds against the same snapshot (verified), so the check
+  and the query cannot disagree. A mismatch is a named outcome.
+- **The result contract, coming out.** As built.
+- **Effects.** As built: recognized by exception class, and an undeclared one is `broke-contract`.
+
+What compile time cannot do: TypeScript sees a catalog as it was when its module was generated, never the live
+database. The generated types make a query well-formed against that snapshot; the catalog contract makes running
+it sound against the live one. Neither is enough alone.
+
+## 9. Build order
+
+1. Generators: casts, functions (resolution, purity, probed effects), the SQL AST; each with its drift test.
+2. The IR, reification and the verifier, with today's lowering kept as the reference semantics.
+3. The passes, lowering into the generated AST, and emission; the normal-form and differential tests.
+4. The front-end laws: closed relations replace `letCte`; non-empty and folded-unique outputs.
+5. The catalog generator and the catalog contract.
+6. Windows, joins and the rest of the surface: each arrives from the generated tables plus the binder laws it
+   needs, not as a hand-written slice.
+
+## 10. Limits
+
+- The binder rules are written, as laws with probes, because DuckDB keeps them in code, not data.
+- Effects come from probes; one no probe finds surfaces at run time as `broke-contract`, never silently.
+- Templated signatures are rules checked by samples, because their type space is infinite.
+- TypeScript's checker has a budget: every generated table and law runs under the 20,532-column test, and the
+  folded-uniqueness law fails closed past it.
+- Compile time sees a catalog snapshot; the transactional catalog contract covers the live database.
+- "Optimal" is a normal form, not a cost model.

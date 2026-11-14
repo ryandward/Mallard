@@ -1,5 +1,8 @@
 # Mallard
 
+This document describes what is built. ARCHITECTURE.md is the design Mallard is moving to: a generated
+language surface, binder laws in the types, and an optimizing ANF compiler.
+
 Mallard is a typed query language for DuckDB 2.0, written in TypeScript. A query is an immutable value; its
 result type is computed from the query that produced it; it compiles to SQL in A-normal form, where every
 intermediate relation is bound by name like a `let`; and its results are parsed, where they enter, against a
