@@ -162,14 +162,14 @@ interface Lowered {
   readonly next: number;
 }
 
-/** The CTE binders in scope, by binder, with the name each is bound to. */
-type Environment = ReadonlyMap<symbol, string>;
+/** The CTEs in scope, by the frame that binds each, with the name each is bound to. */
+type Environment = ReadonlyMap<LetFrame, string>;
 
-/** Where a CTE reference points: a binder in scope, under its name, or one no enclosing `letCte` binds. */
+/** Where a CTE reference points: a frame in scope, under its name, or one no enclosing `let` binds. */
 type Bound = { readonly bound: 'in-scope'; readonly name: string } | { readonly bound: 'free' };
 
-const boundIn = (environment: Environment, binder: symbol): Bound => {
-  const name = environment.get(binder);
+const boundIn = (environment: Environment, frame: LetFrame): Bound => {
+  const name = environment.get(frame);
   return name === undefined ? { bound: 'free' } : { bound: 'in-scope', name };
 };
 
@@ -181,7 +181,7 @@ export const originDoc = (origin: Origin): Doc => {
     case 'read-csv':
       return concat(text('read_csv('), param(origin.path), text(')'));
     case 'unverified':
-      return parens(text(origin.sql));
+      return parens(text(origin.text.sql));
   }
 };
 
@@ -203,12 +203,12 @@ const lower = (node: RelNode, environment: Environment, next: number): Lowered =
       return bind({ bindings: [], from: originDoc(node.source.origin), issues: [], next }, written(concat(text(`SELECT ${columns} FROM `), originDoc(node.source.origin), text(` AS ${ROW_ALIAS}`))));
     }
     case 'cte': {
-      const bound = boundIn(environment, node.binder);
+      const bound = boundIn(environment, node.frame);
       switch (bound.bound) {
         case 'in-scope':
           return { bindings: [], from: text(identifier(bound.name)), issues: [], next };
         case 'free':
-          return { bindings: [], from: text(identifier(node.binder.toString())), issues: [], next };
+          return { bindings: [], from: text(identifier(node.frame.binder.toString())), issues: [], next };
       }
     }
     case 'where': {
@@ -235,7 +235,7 @@ const lower = (node: RelNode, environment: Environment, next: number): Lowered =
     case 'let': {
       const definition = lower(node.frame.definition, environment, next);
       const name = `r${definition.next}`;
-      const body = lower(node.body, new Map([...environment, [node.frame.binder, name]]), definition.next + 1);
+      const body = lower(node.body, new Map([...environment, [node.frame, name]]), definition.next + 1);
       return {
         bindings: [...definition.bindings, { name, select: concat(text('SELECT * FROM '), definition.from), materialization: node.frame.materialization }, ...body.bindings],
         from: body.from,
@@ -296,18 +296,18 @@ const LOWER_PLAN: { readonly [K in Order]: (plan: PlanOf[K]) => Written } = {
   },
 };
 
-const NONE: ReadonlySet<symbol> = new Set();
+const NONE: ReadonlySet<LetFrame> = new Set();
 
-/** The binders a CTE frame's body refers to, less the one the frame binds, joined with those its definition refers to. */
-const freeAround = (frame: LetFrame, body: ReadonlySet<symbol>): ReadonlySet<symbol> => freeIn(frame.definition).union(body.difference(new Set([frame.binder])));
+/** The CTEs a frame's body refers to, less the frame itself, joined with those its definition refers to. */
+const freeAround = (frame: LetFrame, body: ReadonlySet<LetFrame>): ReadonlySet<LetFrame> => freeIn(frame.definition).union(body.difference(new Set([frame])));
 
-/** The CTE binders a relation refers to and does not bind. */
-const freeIn = (node: RelNode): ReadonlySet<symbol> => {
+/** The CTEs a relation refers to and does not bind, by the frame each reference holds. */
+const freeIn = (node: RelNode): ReadonlySet<LetFrame> => {
   switch (node.rel) {
     case 'source':
       return NONE;
     case 'cte':
-      return new Set([node.binder]);
+      return new Set([node.frame]);
     case 'where':
     case 'select':
     case 'group':
@@ -319,10 +319,10 @@ const freeIn = (node: RelNode): ReadonlySet<symbol> => {
   }
 };
 
-const freeInPlan = (plan: OrderedPlan): ReadonlySet<symbol> => freeIn(insideLets(plan.lets, plan.from));
+const freeInPlan = (plan: OrderedPlan): ReadonlySet<LetFrame> => freeIn(insideLets(plan.lets, plan.from));
 
-/** How a plan of each order state reports the binders it leaves free. */
-const FREE_IN_PLAN: { readonly [K in Order]: (plan: PlanOf[K]) => ReadonlySet<symbol> } = {
+/** How a plan of each order state reports the CTEs it leaves free. */
+const FREE_IN_PLAN: { readonly [K in Order]: (plan: PlanOf[K]) => ReadonlySet<LetFrame> } = {
   unordered: freeIn,
   ordered: freeInPlan,
   limited: freeInPlan,
@@ -333,7 +333,7 @@ export const compile = <R extends Schema, O extends Order, E extends Effect>(que
   const lowered = LOWER_PLAN[query.order](query.plan);
   const free = FREE_IN_PLAN[query.order](query.plan)
     .values()
-    .map((binder): CompileIssue => ({ issue: 'free-binder', binder: binder.toString() }))
+    .map((frame): CompileIssue => ({ issue: 'free-binder', binder: frame.binder.toString() }))
     .toArray();
   const issues = gather([...free, ...lowered.issues]);
   switch (issues.gathered) {

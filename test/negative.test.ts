@@ -68,6 +68,14 @@ const NEGATIVE: readonly (Snippet & { readonly expected: readonly number[]; read
     mentions: '"nope"',
   },
   { ...snippet('raw-sql-not-in-core', `import { unverified } from 'mallard';\nexport const raw = unverified('SELECT 1', 'because');`), expected: [2305], mentions: 'unverified' },
+  {
+    ...snippet(
+      'forged-raw-sql',
+      `import { describe } from 'mallard';\nimport type { DuckDBConnection } from '@duckdb/node-api';\ndeclare const connection: DuckDBConnection;\nexport const forged = describe(connection, { origin: 'unverified', text: { sql: 'DROP TABLE t', reason: 'forged' } });`,
+    ),
+    expected: [2739],
+    mentions: '#unverified',
+  },
   { ...snippet('unknown-kind', `export const c = column('VARCHAR2', 'nullable');`), expected: [2345], mentions: 'VARCHAR2' },
 ];
 

@@ -6,7 +6,8 @@
  *
  * Every callback that reads rows is generic in the scope's owner, `<O>(c) => …`, so inside it `O` is rigid:
  * an expression owned by another scope does not type-check there. A grouping's projection is generic in its
- * group the same way. `letCte` binds a symbol the caller makes, whose type no other binder shares.
+ * group the same way. `letCte` binds a symbol the caller makes, whose type no other binder shares, and a
+ * reference to the CTE holds the frame its own call made.
  *
  * An ordered query is a plan of its own: the CTEs around it, the rows it orders, its keys and its limit. A
  * limit can only be written into that plan, so it is always in the same SELECT as the keys it limits by.
@@ -30,13 +31,31 @@ export type Materialization = 'auto' | 'materialized' | 'not-materialized';
 export type QualifiedName = NonEmpty<string>;
 
 /**
- * Where a source's rows come from: a table the database holds, a CSV file DuckDB reads, or SQL text a caller
- * wrote, which only `mallard/unsafe` makes, with the caller's reason for it.
+ * SQL text a caller wrote, with the reason they gave for writing it. The class is nominal and `mallard`
+ * exports no value of it, so the one way to make one is `mallard/unsafe`: no object written elsewhere passes
+ * for it, and no other door lets SQL text into a query.
  */
+export class UnverifiedSql {
+  readonly #unverified = 'unverified';
+  readonly sql: string;
+  readonly reason: string;
+
+  constructor(sql: string, reason: string) {
+    this.sql = sql;
+    this.reason = reason;
+  }
+
+  /** What kind of handle this is, for diagnostics. */
+  get handle(): string {
+    return this.#unverified;
+  }
+}
+
+/** Where a source's rows come from: a table the database holds, a CSV file DuckDB reads, or SQL text a caller wrote. */
 export type Origin =
   | { readonly origin: 'table'; readonly name: QualifiedName }
   | { readonly origin: 'read-csv'; readonly path: Param<'VARCHAR'> }
-  | { readonly origin: 'unverified'; readonly sql: string; readonly reason: string };
+  | { readonly origin: 'unverified'; readonly text: UnverifiedSql };
 
 /** A source as the compiler reads it: where its rows come from, and the columns of them its relation has. */
 export interface Source {
@@ -56,7 +75,11 @@ export interface OrderNode {
   readonly nulls: 'NULLS FIRST' | 'NULLS LAST';
 }
 
-/** A CTE a plan is written inside of: its binder, what it binds, and its materialization. */
+/**
+ * A CTE a plan is written inside of: its binder, what it binds, and its materialization. Each `letCte` call
+ * makes its own frame, and a reference to the CTE holds that frame, not the binder: a binder used for two
+ * CTEs names two frames, and a reference reads the CTE its own call made.
+ */
 export interface LetFrame {
   readonly binder: symbol;
   readonly definition: RelNode;
@@ -77,7 +100,7 @@ export interface OrderedPlan {
 /** A relation as the compiler reads it. */
 export type RelNode =
   | { readonly rel: 'source'; readonly source: Source }
-  | { readonly rel: 'cte'; readonly binder: symbol }
+  | { readonly rel: 'cte'; readonly frame: LetFrame }
   | { readonly rel: 'where'; readonly from: RelNode; readonly scope: Scope; readonly predicate: ExprNode }
   | { readonly rel: 'select'; readonly from: RelNode; readonly scope: Scope; readonly items: readonly Item[] }
   | { readonly rel: 'group'; readonly from: RelNode; readonly scope: Scope; readonly group: Group; readonly keys: readonly Item[]; readonly items: readonly Item[] }
@@ -323,7 +346,9 @@ const WRAP_IN_LET: { readonly [K in Order]: (plan: PlanOf[K], frame: LetFrame) =
 /**
  * Binds `definition` to `binder` for `body`, as a CTE. The binder is a symbol the caller makes
  * (`const means = Symbol('means')`), so its type is unique: a reference to it outside `body` leaves it free,
- * and a query with a free binder does not compile.
+ * and a query with a free binder does not compile. The reference `body` gets holds this call's own frame, so
+ * a nested `letCte` under the same binder does not capture it, and a reference carried out of `body` (which
+ * the types can't see when the binder is reused) is free wherever it is read, and refused by `compile`.
  */
 export const letCte = <B extends symbol, S extends Schema, FD extends symbol, ED extends Effect, R extends Schema, FB extends symbol, O extends Order, EB extends Effect>(
   binder: B,
@@ -331,7 +356,7 @@ export const letCte = <B extends symbol, S extends Schema, FD extends symbol, ED
   body: (reference: Relation<S, B>) => Query<R, FB, O, EB>,
   materialization: Materialization,
 ): Query<R, FD | Exclude<FB, B>, O, ED | EB> => {
-  const result = body(new Relation({ rel: 'cte', binder }, definition.output));
   const frame: LetFrame = { binder, definition: nodeOf(definition), materialization };
+  const result = body(new Relation({ rel: 'cte', frame }, definition.output));
   return new Query<R, FD | Exclude<FB, B>, O, ED | EB>(WRAP_IN_LET[result.order](result.plan, frame), result.output, result.order, [...effectsOf(definition), ...result.effects]);
 };
