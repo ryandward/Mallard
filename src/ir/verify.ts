@@ -21,7 +21,7 @@ import {
   atomsOfBody,
   atomsOfOperation,
   atomsOfRelation,
-  countIn,
+  countedIn,
   expressionsIn,
   inputsOfRelation,
   readsIn,
@@ -65,42 +65,35 @@ const seenIn = <K, B>(bindings: ReadonlyMap<K, B>, key: K): Seen<B> => {
   return binding === undefined ? { seen: 'no' } : { seen: 'yes', binding };
 };
 
-/** Names bound so far, and what reading before binding found. */
-interface Ordering<N> {
-  readonly bound: ReadonlySet<N>;
-  readonly issues: readonly VerifyIssue[];
-}
+/** Each relation reads only relations bound before it: one pass, holding the names bound so far. */
+const relationOrderIssues = (relations: readonly RelationBinding[]): readonly VerifyIssue[] => {
+  const bound = new Set<RelationName>();
+  const issues: VerifyIssue[] = [];
+  for (const binding of relations) {
+    for (const input of inputsOfRelation(binding.operation)) {
+      if (!bound.has(input)) {
+        issues.push({ issue: 'unbound-relation', at: binding.name, name: input });
+      }
+    }
+    bound.add(binding.name);
+  }
+  return issues;
+};
 
-/** Each relation reads only relations bound before it. */
-const relationOrderIssues = (relations: readonly RelationBinding[]): readonly VerifyIssue[] =>
-  relations.reduce<Ordering<RelationName>>(
-    (ordering, binding) => ({
-      bound: ordering.bound.union(new Set([binding.name])),
-      issues: [
-        ...ordering.issues,
-        ...inputsOfRelation(binding.operation)
-          .filter((input) => !ordering.bound.has(input))
-          .map((input): VerifyIssue => ({ issue: 'unbound-relation', at: binding.name, name: input })),
-      ],
-    }),
-    { bound: new Set<RelationName>(), issues: [] },
-  ).issues;
-
-/** Each expression reads only expressions bound before it. */
-const expressionOrderIssues = (expressions: readonly ExpressionBinding[]): readonly VerifyIssue[] =>
-  expressions.reduce<Ordering<ExpressionName>>(
-    (ordering, binding) => ({
-      bound: ordering.bound.union(new Set([binding.name])),
-      issues: [
-        ...ordering.issues,
-        ...atomsOfOperation(binding.operation)
-          .flatMap(expressionsIn)
-          .filter((read) => !ordering.bound.has(read))
-          .map((read): VerifyIssue => ({ issue: 'unbound-expression', at: binding.name, name: read })),
-      ],
-    }),
-    { bound: new Set<ExpressionName>(), issues: [] },
-  ).issues;
+/** Each expression reads only expressions bound before it: one pass, holding the names bound so far. */
+const expressionOrderIssues = (expressions: readonly ExpressionBinding[]): readonly VerifyIssue[] => {
+  const bound = new Set<ExpressionName>();
+  const issues: VerifyIssue[] = [];
+  for (const binding of expressions) {
+    for (const read of atomsOfOperation(binding.operation).flatMap(expressionsIn)) {
+      if (!bound.has(read)) {
+        issues.push({ issue: 'unbound-expression', at: binding.name, name: read });
+      }
+    }
+    bound.add(binding.name);
+  }
+  return issues;
+};
 
 /** What relations and the body read of the expressions, each read naming a bound one. */
 const readExpressionIssues = (program: Program, names: ReadonlySet<ExpressionName>): readonly VerifyIssue[] => [
@@ -116,11 +109,11 @@ const readExpressionIssues = (program: Program, names: ReadonlySet<ExpressionNam
     .map((read): VerifyIssue => ({ issue: 'unbound-expression', at: 'body', name: read })),
 ];
 
-/** A binding's stated use count against its reads; none read is dead. */
-const useIssues = (name: string, stated: number, reads: readonly string[]): readonly VerifyIssue[] => {
-  const counted = countIn(reads, name);
-  return [...(counted === 0 ? [{ issue: 'unused', name } satisfies VerifyIssue] : []), ...(counted === stated ? [] : [{ issue: 'uses', name, stated, counted } satisfies VerifyIssue])];
-};
+/** A binding's stated use count against the count of its reads; one nothing reads is dead. */
+const useIssues = (name: string, stated: number, counted: number): readonly VerifyIssue[] => [
+  ...(counted === 0 ? [{ issue: 'unused', name } satisfies VerifyIssue] : []),
+  ...(counted === stated ? [] : [{ issue: 'uses', name, stated, counted } satisfies VerifyIssue]),
+];
 
 const structureIssues = (program: Program): readonly VerifyIssue[] => {
   const reads = readsIn(program.relations, program.expressions, program.body);
@@ -130,15 +123,15 @@ const structureIssues = (program: Program): readonly VerifyIssue[] => {
     ...(relationNames.has(program.body.relation) ? [] : [{ issue: 'unbound-relation', at: 'body', name: program.body.relation } satisfies VerifyIssue]),
     ...expressionOrderIssues(program.expressions),
     ...readExpressionIssues(program, new Set(program.expressions.map((binding) => binding.name))),
-    ...program.relations.flatMap((binding) => useIssues(binding.name, binding.uses, reads.relations)),
-    ...program.expressions.flatMap((binding) => useIssues(binding.name, binding.uses, reads.expressions)),
+    ...countedIn(program.relations, reads.relations).flatMap((each) => useIssues(each.binding.name, each.binding.uses, each.reads)),
+    ...countedIn(program.expressions, reads.expressions).flatMap((each) => useIssues(each.binding.name, each.binding.uses, each.reads)),
   ];
 };
 
-/** Where an atom is read: over the rows of a scope, or over the groups of a grouping of them. */
+/** Where an atom is read: over the rows of a scope, or over the groups of a grouping of them. Its columns and keys are sets, built once for each relation, so a read of one costs the same however many there are. */
 type Context =
-  | { readonly at: 'rows'; readonly scope: Scope; readonly columns: readonly string[] }
-  | { readonly at: 'groups'; readonly scope: Scope; readonly group: Group; readonly columns: readonly string[]; readonly keys: readonly string[] };
+  | { readonly at: 'rows'; readonly scope: Scope; readonly columns: ReadonlySet<string> }
+  | { readonly at: 'groups'; readonly scope: Scope; readonly group: Group; readonly columns: ReadonlySet<string>; readonly keys: ReadonlySet<string> };
 
 const rowsOf = (context: Context): Context => ({ at: 'rows', scope: context.scope, columns: context.columns });
 
@@ -159,22 +152,47 @@ type Need =
   | { readonly need: 'aggregate'; readonly group: Group; readonly under: Under }
   | { readonly need: 'unbound'; readonly name: ExpressionName };
 
-const sameNeed = (left: Need, right: Need): boolean => {
-  switch (left.need) {
+/** What a need names by identity: the scope of a column, the group of a key or an aggregate; an unbound name names none. */
+const ownerOf = (need: Need): Scope | Group | 'unbound' => {
+  switch (need.need) {
     case 'column':
-      return right.need === 'column' && right.scope === left.scope && right.name === left.name && right.under === left.under;
+      return need.scope;
     case 'key':
-      return right.need === 'key' && right.group === left.group && right.name === left.name && right.under === left.under;
     case 'aggregate':
-      return right.need === 'aggregate' && right.group === left.group && right.under === left.under;
+      return need.group;
     case 'unbound':
-      return right.need === 'unbound' && right.name === left.name;
+      return 'unbound';
   }
 };
 
-/** Each need once, where it is first met. */
-const distinct = (needs: readonly Need[]): readonly Need[] =>
-  needs.reduce<readonly Need[]>((kept, need) => (kept.some((other) => sameNeed(other, need)) ? kept : [...kept, need]), []);
+/** The rest of what a need is: two needs are the same when they name the same owner and this is equal. */
+const restOf = (need: Need): readonly string[] => {
+  switch (need.need) {
+    case 'column':
+    case 'key':
+      return [need.need, need.name, need.under];
+    case 'aggregate':
+      return [need.need, need.under];
+    case 'unbound':
+      return [need.need, need.name];
+  }
+};
+
+/**
+ * Each need once, where it is first met, in one pass: each owner is numbered where it is first met, so a need's
+ * key is its owner's number and the rest of what it is, and a need is kept only when its key is new.
+ */
+const distinct = (needs: readonly Need[]): readonly Need[] => {
+  const owners = new Map<Scope | Group | 'unbound', number>();
+  const kept = new Map<string, Need>();
+  for (const need of needs) {
+    const key = JSON.stringify([owners.getOrInsert(ownerOf(need), owners.size), ...restOf(need)]);
+    if (!kept.has(key)) {
+      kept.set(key, need);
+    }
+  }
+  return [...kept.values()];
+};
 
 /** A need as an aggregate's argument has it: read over the rows of the context's scope. */
 const insideAggregate = (need: Need): Need => {
@@ -252,7 +270,7 @@ const columnIssues = (scope: Scope, column: string, context: Context, reader: Re
     case 'rows':
       return [
         ...(scope === context.scope ? [] : [{ issue: 'foreign-column', at: reader.at, column } satisfies VerifyIssue]),
-        ...(context.columns.includes(column) ? [] : [{ issue: 'missing-column', at: reader.at, column } satisfies VerifyIssue]),
+        ...(context.columns.has(column) ? [] : [{ issue: 'missing-column', at: reader.at, column } satisfies VerifyIssue]),
       ];
   }
 };
@@ -264,7 +282,7 @@ const keyIssues = (group: Group, key: string, context: Context, reader: Reader):
     case 'groups':
       return [
         ...(group === context.group ? [] : [{ issue: 'foreign-key', at: reader.at, key } satisfies VerifyIssue]),
-        ...(context.keys.includes(key) ? [] : [{ issue: 'missing-key', at: reader.at, key } satisfies VerifyIssue]),
+        ...(context.keys.has(key) ? [] : [{ issue: 'missing-key', at: reader.at, key } satisfies VerifyIssue]),
       ];
   }
 };
@@ -311,21 +329,21 @@ const outputIssues = (at: string, names: readonly string[]): readonly VerifyIssu
   ...collisions(names, foldedName).map((colliding): VerifyIssue => ({ issue: 'duplicate-column', at, names: colliding })),
 ];
 
-/** The column names of the relation an operation reads. */
-type Input = { readonly input: 'bound'; readonly columns: readonly string[] } | { readonly input: 'unbound'; readonly issue: VerifyIssue };
+/** The column names of the relation an operation reads, as a set built once. */
+type Input = { readonly input: 'bound'; readonly columns: ReadonlySet<string> } | { readonly input: 'unbound'; readonly issue: VerifyIssue };
 
 const inputOf = (relations: ReadonlyMap<RelationName, RelationBinding>, name: RelationName, at: string): Input => {
   const seen = seenIn(relations, name);
   switch (seen.seen) {
     case 'yes':
-      return { input: 'bound', columns: seen.binding.columns.map((column) => column.name) };
+      return { input: 'bound', columns: new Set(seen.binding.columns.map((column) => column.name)) };
     case 'no':
       return { input: 'unbound', issue: { issue: 'unbound-relation', at, name } };
   }
 };
 
 /** The laws of one relation's operation, over the columns of what it reads. */
-const operationLawIssues = (operation: Exclude<RelationOperation, { readonly op: 'source' }>, columns: readonly string[], reader: Reader): readonly VerifyIssue[] => {
+const operationLawIssues = (operation: Exclude<RelationOperation, { readonly op: 'source' }>, columns: ReadonlySet<string>, reader: Reader): readonly VerifyIssue[] => {
   const rows: Context = { at: 'rows', scope: operation.scope, columns };
   switch (operation.op) {
     case 'where':
@@ -333,7 +351,7 @@ const operationLawIssues = (operation: Exclude<RelationOperation, { readonly op:
     case 'select':
       return [...operation.items.flatMap((item) => atomIssues(item.value, rows, reader)), ...outputIssues(reader.at, operation.items.map((item) => item.name))];
     case 'group': {
-      const groups: Context = { at: 'groups', scope: operation.scope, group: operation.group, columns, keys: operation.keys.map((key) => key.name) };
+      const groups: Context = { at: 'groups', scope: operation.scope, group: operation.group, columns, keys: new Set(operation.keys.map((key) => key.name)) };
       return [
         ...operation.keys.flatMap((key) => atomIssues(key.value, rows, reader)),
         ...operation.items.flatMap((item) => atomIssues(item.value, groups, reader)),

@@ -191,3 +191,22 @@ export const readsIn = (relations: readonly RelationBinding[], expressions: read
 
 /** How many of some reads name one binding. */
 export const countIn = (reads: readonly string[], name: string): number => reads.filter((read) => read === name).length;
+
+/** A binding, and how many reads name it. */
+export interface Counted<B> {
+  readonly binding: B;
+  readonly reads: number;
+}
+
+/** How many of the reads name each binding, in the bindings' order: the reads counted in one pass, then each binding's count read once. */
+export const countedIn = <B extends { readonly name: string }>(bindings: readonly B[], reads: readonly string[]): readonly Counted<B>[] => {
+  const counts = new Map<string, number>();
+  for (const read of reads) {
+    counts.set(read, counts.getOrInsert(read, 0) + 1);
+  }
+  const counted: Counted<B>[] = [];
+  for (const binding of bindings) {
+    counted.push({ binding, reads: counts.getOrInsert(binding.name, 0) });
+  }
+  return counted;
+};
