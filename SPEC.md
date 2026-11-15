@@ -270,8 +270,11 @@ binding claims, and returns every issue as a value: a name read before it is bou
 use count that is not the count of reads; a column of another scope, or one the input does not have; a
 grouping that reads rows outside an aggregate, or another grouping's key or aggregate; an output with no
 columns, or two columns DuckDB reads as one; a binding that claims to be purer, to raise less, or to be more
-determined than what it reads. Structure is checked first, and the rest only when it is sound. A typed caller
-cannot fail it; it checks Mallard.
+determined than what it reads. Structure is checked first, and the rest only when it is sound. Each binding
+is verified once, in one pass over the bindings in order: what it reads that the laws judge is recorded for
+it, and a read of it is judged by that record, never by reading its expression again, so a binding read many
+times costs one check. A flaw a read reaches by two paths through a shared binding is reported once. A typed
+caller cannot fail it; it checks Mallard.
 
 ## 7. Results
 

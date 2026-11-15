@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { Group, Scope } from '../src/ast/expr.ts';
-import { add, double, isNotNull, multiply } from '../src/ast/ops.ts';
+import { add, double, isNotNull, multiply, type ScalarExpr } from '../src/ast/ops.ts';
 import { ascending, groupBy, letCte, limit, orderBy, select, table, unordered, where, type Relation } from '../src/ast/relation.ts';
 import type { ExpressionBinding, NamedAtom, Program, RelationBinding } from '../src/ir/ir.ts';
 import { reify } from '../src/ir/reify.ts';
@@ -161,7 +161,18 @@ const programOf = (relations: readonly RelationBinding[], expressions: readonly 
 
 const idOf = (owner: Scope, name: string): NamedAtom => ({ name: 'id', value: { atom: 'column', scope: owner, name } });
 
+/** An expression added to itself `times` times over: each step reads the one before it twice. */
+const doubled = <O>(expr: ScalarExpr<'DOUBLE', 'nullable', 'row', O, never>, times: number): ScalarExpr<'DOUBLE', 'nullable', 'row', O, never> =>
+  times === 0 ? expr : doubled(add(expr, expr), times - 1);
+
 describe('the verifier', () => {
+  it('verifies each binding once, so a chain of forty, each read twice by the next, takes well under a second', () => {
+    const query = select(observations, (c) => ({ y: doubled(add(c('x'), c('x')), 39) }));
+    const started = performance.now();
+    const issues = verify(reify(query));
+    expect({ issues, fast: performance.now() - started < 500 }).toEqual({ issues: [], fast: true });
+  });
+
   it('finds nothing wrong with a well-formed program', () => {
     expect(verify(programOf([source, selecting([idOf(scope, 'id')])], []))).toEqual([]);
   });

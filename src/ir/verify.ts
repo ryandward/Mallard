@@ -4,8 +4,11 @@
  * a Mallard bug, or a caller in plain JavaScript.
  *
  * Structure comes first: every name is bound before it is read, every binding is read, and every use count is
- * the count of its reads. Only a program sound in structure is walked for the rest, so a binding that reads
- * itself cannot send the walk around forever. Then the laws: a row-level atom reads its own scope's columns,
+ * the count of its reads; the rest is judged only on a program sound in structure. Each binding is verified
+ * once, in one pass over the bindings in order: what it reads that the laws judge is recorded for it, from its
+ * own atoms and what was recorded for the bindings it reads, and a read of it is judged by that record, never
+ * by reading its expression again. A binding read twice is not checked twice, so sharing costs nothing; a
+ * binding that reads itself, or one bound later, finds no record, and is unbound. Then the laws: a row-level atom reads its own scope's columns,
  * and only ones its input has; a group-level atom reads its own grouping's keys and aggregates, and reads rows
  * only inside an aggregate; an output has columns, no two of which DuckDB would read as one. Then the facts:
  * no binding claims to be purer, or to raise less, than what it reads, and a relation that breaks ties,
@@ -139,9 +142,106 @@ type Context =
 
 const rowsOf = (context: Context): Context => ({ at: 'rows', scope: context.scope, columns: context.columns });
 
-/** The bindings a law reads by name, and the binding being checked. */
+/**
+ * Where a binding reads a column, a key or an aggregate: in the context the binding is read in, or inside an
+ * aggregate's argument, which is read over the rows of that context's scope.
+ */
+type Under = 'context' | 'aggregate';
+
+/**
+ * What a binding reads that the scope laws judge: each column, key and aggregate its expression reads, through
+ * every binding below it, each once, in the order a depth-first reading first meets it. Recorded once for each
+ * binding, so a read of it is judged by these, and the expression is never read again.
+ */
+type Need =
+  | { readonly need: 'column'; readonly scope: Scope; readonly name: string; readonly under: Under }
+  | { readonly need: 'key'; readonly group: Group; readonly name: string; readonly under: Under }
+  | { readonly need: 'aggregate'; readonly group: Group; readonly under: Under }
+  | { readonly need: 'unbound'; readonly name: ExpressionName };
+
+const sameNeed = (left: Need, right: Need): boolean => {
+  switch (left.need) {
+    case 'column':
+      return right.need === 'column' && right.scope === left.scope && right.name === left.name && right.under === left.under;
+    case 'key':
+      return right.need === 'key' && right.group === left.group && right.name === left.name && right.under === left.under;
+    case 'aggregate':
+      return right.need === 'aggregate' && right.group === left.group && right.under === left.under;
+    case 'unbound':
+      return right.need === 'unbound' && right.name === left.name;
+  }
+};
+
+/** Each need once, where it is first met. */
+const distinct = (needs: readonly Need[]): readonly Need[] =>
+  needs.reduce<readonly Need[]>((kept, need) => (kept.some((other) => sameNeed(other, need)) ? kept : [...kept, need]), []);
+
+/** A need as an aggregate's argument has it: read over the rows of the context's scope. */
+const insideAggregate = (need: Need): Need => {
+  switch (need.need) {
+    case 'column':
+    case 'key':
+    case 'aggregate':
+      return { ...need, under: 'aggregate' };
+    case 'unbound':
+      return need;
+  }
+};
+
+/** The needs recorded for each binding. */
+type Needs = ReadonlyMap<ExpressionName, readonly Need[]>;
+
+const atomNeeds = (atom: Atom, needs: Needs): readonly Need[] => {
+  switch (atom.atom) {
+    case 'param':
+      return [];
+    case 'column':
+      return [{ need: 'column', scope: atom.scope, name: atom.name, under: 'context' }];
+    case 'key':
+      return [{ need: 'key', group: atom.group, name: atom.name, under: 'context' }];
+    case 'expression': {
+      const seen = seenIn(needs, atom.name);
+      switch (seen.seen) {
+        case 'yes':
+          return seen.binding;
+        case 'no':
+          return [{ need: 'unbound', name: atom.name }];
+      }
+    }
+  }
+};
+
+/** A binding's needs: its own atoms', with those of the bindings it reads as they were recorded. */
+const bindingNeeds = (binding: ExpressionBinding, needs: Needs): readonly Need[] => {
+  const operation = binding.operation;
+  switch (operation.op) {
+    case 'count-rows':
+      return [{ need: 'aggregate', group: operation.group, under: 'context' }];
+    case 'aggregate':
+      return distinct([{ need: 'aggregate', group: operation.group, under: 'context' }, ...atomNeeds(operation.argument, needs).map(insideAggregate)]);
+    case 'binary':
+    case 'not':
+    case 'is-null':
+    case 'is-not-null':
+    case 'cast':
+    case 'try-cast':
+    case 'coalesce':
+      return distinct(atomsOfOperation(operation).flatMap((atom) => atomNeeds(atom, needs)));
+  }
+};
+
+/** Every binding's needs, each made once, in one pass over the bindings in order: each reads only earlier ones. */
+const needsOf = (expressions: readonly ExpressionBinding[]): Needs => {
+  const needs = new Map<ExpressionName, readonly Need[]>();
+  for (const binding of expressions) {
+    needs.set(binding.name, bindingNeeds(binding, needs));
+  }
+  return needs;
+};
+
+/** The needs recorded for each binding, and the binding being checked. */
 interface Reader {
-  readonly expressions: ReadonlyMap<ExpressionName, ExpressionBinding>;
+  readonly needs: Needs;
   readonly at: string;
 }
 
@@ -179,43 +279,31 @@ const aggregateIssues = (group: Group, context: Context, reader: Reader): readon
   }
 };
 
-const bindingIssues = (binding: ExpressionBinding, context: Context, reader: Reader): readonly VerifyIssue[] => {
-  const operation = binding.operation;
-  switch (operation.op) {
-    case 'count-rows':
-      return aggregateIssues(operation.group, context, reader);
+/** The context a need is judged in: the reader's own, or the rows of its scope inside an aggregate. */
+const contextUnder = (under: Under, context: Context): Context => {
+  switch (under) {
+    case 'context':
+      return context;
     case 'aggregate':
-      return [...aggregateIssues(operation.group, context, reader), ...atomIssues(operation.argument, rowsOf(context), reader)];
-    case 'binary':
-    case 'not':
-    case 'is-null':
-    case 'is-not-null':
-    case 'cast':
-    case 'try-cast':
-    case 'coalesce':
-      return atomsOfOperation(operation).flatMap((atom) => atomIssues(atom, context, reader));
+      return rowsOf(context);
   }
 };
 
-const atomIssues = (atom: Atom, context: Context, reader: Reader): readonly VerifyIssue[] => {
-  switch (atom.atom) {
-    case 'param':
-      return [];
+const needIssues = (need: Need, context: Context, reader: Reader): readonly VerifyIssue[] => {
+  switch (need.need) {
     case 'column':
-      return columnIssues(atom.scope, atom.name, context, reader);
+      return columnIssues(need.scope, need.name, contextUnder(need.under, context), reader);
     case 'key':
-      return keyIssues(atom.group, atom.name, context, reader);
-    case 'expression': {
-      const seen = seenIn(reader.expressions, atom.name);
-      switch (seen.seen) {
-        case 'no':
-          return [{ issue: 'unbound-expression', at: reader.at, name: atom.name }];
-        case 'yes':
-          return bindingIssues(seen.binding, context, reader);
-      }
-    }
+      return keyIssues(need.group, need.name, contextUnder(need.under, context), reader);
+    case 'aggregate':
+      return aggregateIssues(need.group, contextUnder(need.under, context), reader);
+    case 'unbound':
+      return [{ issue: 'unbound-expression', at: reader.at, name: need.name }];
   }
 };
+
+/** An atom read in a context: its needs, judged there; a bound expression's are the ones recorded for it. */
+const atomIssues = (atom: Atom, context: Context, reader: Reader): readonly VerifyIssue[] => atomNeeds(atom, reader.needs).flatMap((need) => needIssues(need, context, reader));
 
 /** An output has columns, and no two names DuckDB reads as one. */
 const outputIssues = (at: string, names: readonly string[]): readonly VerifyIssue[] => [
@@ -257,9 +345,9 @@ const operationLawIssues = (operation: Exclude<RelationOperation, { readonly op:
   }
 };
 
-const relationLawIssues = (binding: RelationBinding, relations: ReadonlyMap<RelationName, RelationBinding>, expressions: ReadonlyMap<ExpressionName, ExpressionBinding>): readonly VerifyIssue[] => {
+const relationLawIssues = (binding: RelationBinding, relations: ReadonlyMap<RelationName, RelationBinding>, needs: Needs): readonly VerifyIssue[] => {
   const operation = binding.operation;
-  const reader: Reader = { expressions, at: binding.name };
+  const reader: Reader = { needs, at: binding.name };
   switch (operation.op) {
     case 'source':
       return outputIssues(binding.name, operation.source.columns.map((column) => column.name));
@@ -278,7 +366,7 @@ const relationLawIssues = (binding: RelationBinding, relations: ReadonlyMap<Rela
   }
 };
 
-const bodyLawIssues = (program: Program, relations: ReadonlyMap<RelationName, RelationBinding>, expressions: ReadonlyMap<ExpressionName, ExpressionBinding>): readonly VerifyIssue[] => {
+const bodyLawIssues = (program: Program, relations: ReadonlyMap<RelationName, RelationBinding>, needs: Needs): readonly VerifyIssue[] => {
   const body = program.body;
   switch (body.body) {
     case 'rows':
@@ -289,7 +377,7 @@ const bodyLawIssues = (program: Program, relations: ReadonlyMap<RelationName, Re
         case 'unbound':
           return [input.issue];
         case 'bound':
-          return [body.keys.first, ...body.keys.rest].flatMap((key) => atomIssues(key.value, { at: 'rows', scope: body.scope, columns: input.columns }, { expressions, at: 'body' }));
+          return [body.keys.first, ...body.keys.rest].flatMap((key) => atomIssues(key.value, { at: 'rows', scope: body.scope, columns: input.columns }, { needs, at: 'body' }));
       }
     }
   }
@@ -357,11 +445,12 @@ export const verify = (program: Program): readonly VerifyIssue[] => {
   const structure = structureIssues(program);
   const relations = new Map(program.relations.map((binding) => [binding.name, binding]));
   const expressions = new Map(program.expressions.map((binding) => [binding.name, binding]));
+  const needs = needsOf(program.expressions);
   return structure.length > 0
     ? structure
     : [
-        ...program.relations.flatMap((binding) => relationLawIssues(binding, relations, expressions)),
-        ...bodyLawIssues(program, relations, expressions),
+        ...program.relations.flatMap((binding) => relationLawIssues(binding, relations, needs)),
+        ...bodyLawIssues(program, relations, needs),
         ...program.expressions.flatMap((binding) => claimIssues(binding.name, binding.purity, binding.effects, atomsOfOperation(binding.operation).flatMap((atom) => factsOf(atom, expressions)))),
         ...program.relations.flatMap((binding) => relationClaimIssues(binding, relations, expressions)),
       ];

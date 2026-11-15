@@ -68,12 +68,17 @@ export class Expr<C extends AnyColumnType, L extends Level, O, E extends Effect>
   readonly owners: readonly O[];
   readonly effects: readonly E[];
 
+  /**
+   * Owners and effects are kept once each. An operator joins its operands' lists, so an expression that reads
+   * one value twice would double them, and a chain of such reads (`x2 = x1 + x1`, `x3 = x2 + x2`, ...) would
+   * grow them exponentially.
+   */
   constructor(node: ExprNode, column: Column<C>, level: L, owners: readonly O[], effects: readonly E[]) {
     this.node = node;
     this.column = column;
     this.level = level;
-    this.owners = owners;
-    this.effects = effects;
+    this.owners = [...new Set(owners)];
+    this.effects = [...new Set(effects)];
   }
 
   get handle(): string {
