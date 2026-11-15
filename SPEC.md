@@ -313,11 +313,20 @@ elsewhere passes for one. The source carries no schema: a caller describes it an
 | `test/` | live tests against in-memory DuckDB 2.0, negative type tests, the wide-schema test, generator drift tests |
 | `test/e2e/` | the CSV files, end to end (`npm run test:e2e`) |
 
-Four modules are generated, and each is printed by `scripts/generate.ts` and checked by the drift test:
-`src/node/exceptions.generated.ts` (DuckDB's exception types, from `exception.cpp`),
-`src/types/catalog.generated.ts` (scalar kinds, float kinds, orderable and constructed kinds),
-`src/ast/operators.generated.ts` (arithmetic, comparison and aggregate result kinds, asked of the engine) and
-`src/node/type_ids.generated.ts` (what each client type id means).
+Each generated module is printed by `scripts/generate.ts`, landed with an edit, and compared with a fresh
+derivation by a test: the quick ones on every unit run, the slow ones in the drift project.
+
+- Quick: `src/node/exceptions.generated.ts` (DuckDB's exception types, from `exception.cpp`),
+  `src/types/catalog.generated.ts` (scalar kinds, float kinds, orderable and constructed kinds),
+  `src/ast/operators.generated.ts` (arithmetic, comparison and aggregate result kinds, asked of the engine),
+  `src/node/type_ids.generated.ts` (what each client type id means), `src/ast/{scalar,aggregate,window}_functions.generated.ts`
+  (every overload, alias, stability and side effect `duckdb_functions()` declares) and `src/emit/sql_ast.generated.ts`
+  (the SELECT parse tree, with a writer whose JSON is what `json_serialize_sql` writes).
+- Slow: `src/types/casts.generated.ts` (implicit cast costs, and what explicit casts do to boundary values) and
+  `src/ast/scalar_effects.generated.ts` (the exception types each scalar overload raised on a grid of boundary values).
+
+Overload resolution is a rule, not a table (`src/types/resolution.ts`): DuckDB's binder over the generated
+overloads and costs, every part citing the source it mirrors, and checked against the engine by its drift test.
 
 ## 11. Tests
 

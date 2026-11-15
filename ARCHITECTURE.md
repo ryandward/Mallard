@@ -67,6 +67,47 @@ a test project of their own, as the CSV suite does.
 - Casts between zoned and unzoned kinds depend on the session's time zone. The probes set it to UTC, so the
   facts are the same on every machine; under another zone, such a cast can fail where UTC's does not.
 
+**What the function probes found in DuckDB 2.0,** each now a fact in `scalar_effects.generated.ts` or in how
+`scripts/effects.ts` probes:
+
+- `memory_limit` bounds the buffer manager, not what a scalar function allocates for its result. Under a 1 GB
+  limit, `repeat('x', 2000000000)` allocates 2 GB in 14 seconds and `range(0, 300000000)` 2.4 GB in 65. An
+  argument can exhaust the process's memory, and then the kernel ends the process: no outcome is a value. Under
+  an operating-system limit on the process's data (`prlimit --data`), the same calls raise OUT_OF_MEMORY at
+  once. The probes run that way, under 2 GB, so a function whose result size follows an argument shows
+  OUT_OF_MEMORY in its effects. Section 8 says how Mallard covers this.
+- `TRY()` swallows only INVALID_INPUT, OUT_OF_RANGE and CONVERSION (`Exception::IsExecutionError`,
+  `src/common/exception.cpp`, line 202). Every other type, OUT_OF_MEMORY and INTERNAL among them, passes through.
+- The optimizer can skip a call that would raise. On arguments it knows are not NULL, it folds `f(x) IS NULL` to
+  false without calling `f`, so `CAST(v * 2 IS NULL AS VARCHAR)` over a one-row select of `9223372036854775807`
+  answers `false` where `v * 2` overflows. A probe that asks whether a call is NULL misses its failures; the
+  probes hash the call's value instead. An expression's probed effects are what it can raise, not what it must.
+- Whether a call raises can depend on how its rows are vectorized: `date_diff('0', d, NULL)` raises across a
+  grid of rows and gives NULL alone. The probes run each function on one thread, in a process of its own, so a
+  probe finds the same thing every time; 27 record such rows as `contradicted`.
+- A single call can run for a minute: `bitstring(BIT, INTEGER)`, and `range` and `generate_series` over TIMESTAMP
+  WITH TIME ZONE, step hundreds of millions of times inside one call, which neither the data limit nor an
+  interrupt stops. Their probes are recorded as `slow`, without effects, since what they raise depends on when
+  they are stopped. Seven functions' results follow an argument's size (`repeat`, `lpad`, `rpad`, `range`,
+  `generate_series`, `list_resize`, `bitstring`), each with OUT_OF_MEMORY among its effects.
+
+**What the parse tree and resolution checks found,** each in `sql_ast.generated.ts`, `src/types/resolution.ts` or
+their tests:
+
+- The serializers, not the JSON schemas, say what `json_serialize_sql` writes: the four hand-serialized classes
+  (CAST, FUNCTION, OPERATOR, WINDOW) write keys their schema entries do not list.
+- A CTE_NODE loses its CTE when deserialized: a CTE_NODE for `x` comes back as `SELECT a FROM x`, the `WITH`
+  gone. The 2.0 parser never makes one, so lowering writes CTEs only in a SELECT node's `cte_map`.
+- VALUES never round-trips (DuckDB prints it back as a subquery, one level deeper each time), and `RESPECT
+  NULLS` is dropped when a window function is printed.
+- `duckdb_functions()` does not report default parameter values (`lag`, `lead`, `to_base`, ...) or variadics
+  that take only named arguments (`struct_pack`, `union_value`, ...); the rule lists them with their source
+  lines. A scalar function with default NULL handling folds a call with a NULL constant into a NULL of its
+  declared type before its templates bind, and 66 functions' own callbacks refuse or retype calls after the
+  overload is chosen. The rule states what the signature determines; the drift test names each callback's
+  behavior with the line that does it, and fails on any other disagreement.
+- `list_resize` given a VARIANT and `decimal_division` given two integers raise INTERNAL where a refusal belongs.
+
 **Why resolution is a rule, not a table.** Enumerating every argument tuple the implicit casts allow is
 5,263,449 engine probes, about 43 minutes at half a millisecond each; eight high-arity functions account for
 most of it (`to_aggregate_state` with five arguments alone is 1,620,000), and a table that size could not be a
@@ -216,7 +257,8 @@ WITH entry when it is shared.
 - every MATERIALIZED entry is volatile, side-effecting or nondeterministic;
 - no two adjacent blocks would fuse under the algebra;
 - no pure non-trivial expression is computed twice in one block;
-- the text parses, under `json_serialize_sql(sql, skip_default := true)`, to exactly the AST Mallard built.
+- the text parses, under `json_serialize_sql(sql, skip_default := true)`, to exactly the AST Mallard built,
+  `named_param_map` compared as a set: DuckDB writes it in hash order (`SELECT ?, ?` writes "2" before "1").
 
 "Optimal" means this normal form. Join order and physical plans stay with DuckDB, because only the engine has
 statistics.
@@ -237,6 +279,13 @@ results.
   generated exception classes. The two refinements `engine_error.ts` makes today by matching message text
   ("Division by zero in expression", "More than one row returned by a subquery") go, because a failure is
   classified by its class alone.
+
+- **Memory (proposed).** DuckDB's `memory_limit` does not bound what a function allocates for its result
+  (section 3), and nothing inside the process can: a call that asks for more memory than the machine has ends
+  the process, with no outcome. Two parts cover it. The functions whose result size follows an argument are
+  known, as OUT_OF_MEMORY among their probed effects, and the surface takes their size arguments only with a
+  stated maximum. A process that runs Mallard on arguments it does not control runs under a limit on its data,
+  where exhaustion raises OUT_OF_MEMORY and comes back as an outcome like any other.
 
 What compile time cannot do: TypeScript sees a catalog as it was when its module was generated, never the live
 database. The generated types make a query well-formed against that snapshot; the catalog contract makes running

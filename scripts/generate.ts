@@ -10,6 +10,7 @@
  *   node scripts/generate.ts window-functions     (src/ast/window_functions.generated.ts)
  *   node scripts/generate.ts sql-ast      (src/emit/sql_ast.generated.ts)
  *   node scripts/generate.ts casts        (src/types/casts.generated.ts)
+ *   node scripts/generate.ts scalar-effects       (src/ast/scalar_effects.generated.ts)
  *
  * L checks every TypeScript file an edit writes, so the printed module is landed with an edit, never
  * written by this script. `test/generated.test.ts` derives the quick modules again and compares;

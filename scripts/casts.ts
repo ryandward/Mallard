@@ -85,7 +85,7 @@ const heldBy = (from: string): string => `(SELECT candidate, TRY_CAST(candidate 
 const valueOf = (candidate: string, from: string): string => `CAST(${stringLiteral(candidate)} AS ${sqlNameOf(from)})`;
 
 /** Casts between zoned and unzoned kinds depend on the session's time zone; every probe engine is set to UTC, so the facts are the same on every machine. */
-const withProbeEngine = <T>(use: (connection: DuckDBConnection) => Promise<T>): Promise<T> =>
+export const withProbeEngine = <T>(use: (connection: DuckDBConnection) => Promise<T>): Promise<T> =>
   withEngine(async (connection) => {
     await atBoundary(connection.run("SET TimeZone = 'UTC'"));
     return use(connection);

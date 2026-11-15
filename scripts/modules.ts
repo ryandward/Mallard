@@ -21,6 +21,7 @@ import {
   type TypeIdFact,
 } from './catalog.ts';
 import { readCasts, type CastProbe, type TryCast } from './casts.ts';
+import { readEffects, type EffectFact } from './effects.ts';
 import { sqlAstModule } from './sql_ast.ts';
 import { FUNCTION_KINDS, readFunctions, type FunctionKind, type OverloadFact } from './functions.ts';
 import { DUCKDB_TAG, EXCEPTION_SOURCE, readExceptions, type ExceptionFact, type ExceptionsRead } from './exceptions.ts';
@@ -364,7 +365,11 @@ const costEntry = (to: string, cost: ArmCost): Result<readonly string[], Unread>
   }
 };
 
-/** A pair's entry in the implicit costs: none when the engine does not cast it implicitly, 0 to the kind itself. */
+/**
+ * A pair's entry in the implicit costs: none when the engine does not cast it implicitly; from NULL, the
+ * target's cost, to NULL itself too, because `CastRules::ImplicitCast` (`cast_rules.cpp`, line 394) asks
+ * whether the source is NULL before it asks whether the two kinds are the same; otherwise 0 to the kind itself.
+ */
 const implicitEntry = (costs: TargetCosts, typeIds: readonly EnumValue[], found: CastProbe): Result<readonly string[], Unread> => {
   switch (found.implicit.implicit) {
     case 'no':
@@ -374,7 +379,9 @@ const implicitEntry = (costs: TargetCosts, typeIds: readonly EnumValue[], found:
     case 'unread':
       return failed(unread('implicit', `${found.from} to ${found.to}: ${found.implicit.answer}`));
     case 'yes':
-      return found.from === found.to ? ok([`${quoted(found.to)}: 0`]) : andThen(memberOf(typeIds, found.to), (member) => costEntry(found.to, costOf(costs, member)));
+      return found.from === found.to && found.from !== 'NULL'
+        ? ok([`${quoted(found.to)}: 0`])
+        : andThen(memberOf(typeIds, found.to), (member) => costEntry(found.to, costOf(costs, member)));
   }
 };
 
@@ -620,6 +627,77 @@ export const castsModule = async (): Promise<string> => {
   }
 };
 
+/** The order of the probes: by function, overload, then the arguments probed. */
+const probeOrder = (fact: EffectFact): string => [fact.name, fact.signature, fact.arguments].join('\u001f');
+
+/** Each overload whose probes raised something, with the types they raised. */
+const raisesEntriesOf = (facts: readonly EffectFact[]): readonly string[] =>
+  [...Map.groupBy(facts, (fact) => fact.signature)].flatMap(([signature, overload]) => {
+    const raises = [...new Set(overload.flatMap((fact) => fact.raises))].toSorted();
+    return raises.length === 0 ? [] : [`${quoted(signature)}: [${raises.map((type) => quoted(type)).join(', ')}]`];
+  });
+
+/** Each overload some of whose probes did not finish, with why. */
+const unprobedEntriesOf = (facts: readonly EffectFact[]): readonly string[] =>
+  [...Map.groupBy(facts, (fact) => fact.signature)].flatMap(([signature, overload]) => {
+    const notes = overload.flatMap((fact) => fact.notes.map((note) => `{ arguments: ${quoted(fact.arguments)}, reason: ${quoted(note.reason)}, detail: ${quoted(note.detail)} }`));
+    return notes.length === 0 ? [] : [`${quoted(signature)}: [${notes.join(', ')}]`];
+  });
+
+/** One line per function that has entries, in probe order. */
+const effectLinesOf = (facts: readonly EffectFact[], entriesOf: (named: readonly EffectFact[]) => readonly string[]): readonly string[] =>
+  [...Map.groupBy(facts, (fact) => fact.name)].flatMap(([name, named]) => {
+    const entries = entriesOf(named);
+    return entries.length === 0 ? [] : [`  ${quoted(name)}: { ${entries.join(', ')} },`];
+  });
+
+export const renderEffects = (facts: readonly EffectFact[]): string => {
+  const ordered = facts.toSorted((left, right) => (probeOrder(left) < probeOrder(right) ? -1 : probeOrder(left) > probeOrder(right) ? 1 : 0));
+  return [
+    ...header(`What DuckDB ${DUCKDB_TAG}'s scalar functions raise, probed on boundary values in UTC.`, 'scalar-effects', SLOW),
+    "import type { ExceptionType } from '../node/exceptions.generated.ts';",
+    '',
+    '/**',
+    ' * The exception types each overload raised, by function and by overload as `FUNCTIONS` in',
+    ' * `scalar_functions.generated.ts` writes it. Each overload was called on a grid of boundary values: the cast',
+    " * probes' candidates, a few constructed values, and NULL, with templates and `ANY` at INTEGER and at VARCHAR",
+    ` * (\`scripts/effects.ts\`, ${facts.length} probes); the rows that failed were called alone for their exception type,`,
+    ' * enough of them that every value of every parameter was among them. An overload in neither this table nor',
+    ' * `UNPROBED` raised nothing on its grid: a probe shows that a call can fail, never that it cannot. A `slow`',
+    ' * probe used more than 25 seconds of CPU, a call stepping hundreds of millions of times; what it raised is',
+    ' * not recorded, since that depends on when it was stopped. INTERNAL can invalidate the database for every',
+    ' * connection, and a probe it did is `unfinished` in `UNPROBED`; OUT_OF_MEMORY means a call asked for more',
+    ' * than the 2 GB a probe allows. Volatile and side-effecting functions are not probed.',
+    ' */',
+    'export const RAISES = {',
+    ...effectLinesOf(ordered, raisesEntriesOf),
+    '} as const satisfies { readonly [name: string]: { readonly [overload: string]: readonly ExceptionType[] } };',
+    '',
+    '/** Why a probe of an overload with some arguments did not finish, or cannot be trusted. */',
+    'export interface Unprobed {',
+    '  readonly arguments: string;',
+    "  readonly reason: 'lambda' | 'shadowed' | 'refused' | 'no values' | 'contradicted' | 'unfinished' | 'slow' | 'crashed' | 'invalid database' | 'unread';",
+    '  readonly detail: string;',
+    '}',
+    '',
+    '/** The overloads some of whose probes did not finish: `RAISES` covers only the probes that did. */',
+    'export const UNPROBED = {',
+    ...effectLinesOf(ordered, unprobedEntriesOf),
+    '} as const satisfies { readonly [name: string]: { readonly [overload: string]: readonly Unprobed[] } };',
+    '',
+  ].join('\n');
+};
+
+export const effectsModule = async (): Promise<string> => {
+  const facts = await readEffects();
+  switch (facts.result) {
+    case 'ok':
+      return renderEffects(facts.value);
+    case 'failed':
+      return unreadModule('src/ast/scalar_effects.generated.ts', itemsOf(facts.issues));
+  }
+};
+
 /** A generated module: the name `generate.ts` prints it by, where it is committed, and how its text is derived. */
 export interface GeneratedModule {
   readonly name: string;
@@ -638,4 +716,7 @@ export const MODULES: readonly GeneratedModule[] = [
 ];
 
 /** The modules whose probes take long enough that only the drift project derives them again. */
-export const SLOW_MODULES: readonly GeneratedModule[] = [{ name: 'casts', path: 'src/types/casts.generated.ts', derive: castsModule }];
+export const SLOW_MODULES: readonly GeneratedModule[] = [
+  { name: 'casts', path: 'src/types/casts.generated.ts', derive: castsModule },
+  { name: 'scalar-effects', path: 'src/ast/scalar_effects.generated.ts', derive: effectsModule },
+];
