@@ -245,8 +245,13 @@ export interface GroupContext<S extends Schema, K extends Schema, O, G> {
 /** A grouping's projection: each output column's expression, a constant or of the group. */
 export type GroupProjection<R extends Schema, G, E extends Effect> = { readonly [N in keyof R]: Expr<R[N], 'const' | 'group', G, E> };
 
-/** The keys a grouping groups by: row-level expressions, by name. */
-export type Keys<K extends Schema, O, E extends Effect> = { readonly [N in keyof K]: Expr<K[N], 'const' | 'row', O, E> };
+/**
+ * The keys a grouping groups by: expressions that read the row, by name. A constant is not a key. DuckDB refuses a
+ * parameter in GROUP BY and reads an integer literal there as a position in the select list, so no constant could
+ * be written there safely; and a grouping by a constant is one group when there are rows, which a grouping with no
+ * keys, filtered on its count, says plainly.
+ */
+export type Keys<K extends Schema, O, E extends Effect> = { readonly [N in keyof K]: Expr<K[N], 'row', O, E> };
 
 const aggregate = (group: Group, aggregateFunction: AggregateFunction, argument: AnyExpr): ExprNode => ({ node: 'aggregate', group, function: aggregateFunction, argument });
 
@@ -301,10 +306,15 @@ export type Nulls = 'nulls-first' | 'nulls-last';
 
 const NULLS = { 'nulls-first': 'NULLS FIRST', 'nulls-last': 'NULLS LAST' } as const;
 
-export const ascending = <C extends AnyColumnType, O, E extends Effect>(expr: Expr<C, 'const' | 'row', O, E>, nulls: Nulls): OrderKey<O, E> =>
+/**
+ * An order key reads the row. A constant orders nothing, and no constant could be written as a key safely: DuckDB
+ * refuses a parameter in ORDER BY, and reads an integer literal there as a position in the select list.
+ */
+export const ascending = <C extends AnyColumnType, O, E extends Effect>(expr: Expr<C, 'row', O, E>, nulls: Nulls): OrderKey<O, E> =>
   new OrderKey({ expr, direction: 'ASC', nulls: NULLS[nulls] }, expr.owners, expr.effects);
 
-export const descending = <C extends AnyColumnType, O, E extends Effect>(expr: Expr<C, 'const' | 'row', O, E>, nulls: Nulls): OrderKey<O, E> =>
+/** As `ascending`, largest first. */
+export const descending = <C extends AnyColumnType, O, E extends Effect>(expr: Expr<C, 'row', O, E>, nulls: Nulls): OrderKey<O, E> =>
   new OrderKey({ expr, direction: 'DESC', nulls: NULLS[nulls] }, expr.owners, expr.effects);
 
 export const orderBy = <S extends Schema, F extends symbol, E extends Effect = never, EO extends Effect = never>(

@@ -158,9 +158,12 @@ tables leave them out.
 
 ### 3.5 Levels and owners
 
-- `const`: no column references; usable anywhere.
-- `row`: refers to the columns of a row scope; usable in a row projection, a filter, a group key and an
-  aggregate's arguments.
+- `const`: no column references; usable anywhere but as a group key or an order key. DuckDB refuses a
+  parameter in GROUP BY and ORDER BY, and reads an integer literal there as a position in the select list, so a
+  constant key could be written neither way; ordering by a constant orders nothing, and grouping by one is a
+  grouping with no keys, filtered on its count.
+- `row`: refers to the columns of a row scope; usable in a row projection, a filter, a group key, an order key
+  and an aggregate's arguments.
 - `group`: a group key or an aggregate, owned by one grouping; usable only in that grouping's projection and
   filter.
 - `window`: a window function over a row scope; usable only in a row projection (phase 2).

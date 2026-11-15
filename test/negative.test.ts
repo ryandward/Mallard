@@ -77,6 +77,8 @@ const NEGATIVE: readonly (Snippet & { readonly expected: readonly number[]; read
     mentions: '#unverified',
   },
   { ...snippet('unknown-kind', `export const c = column('VARCHAR2', 'nullable');`), expected: [2345], mentions: 'VARCHAR2' },
+  { ...snippet('constant-group-key', `export const q = groupBy(t, () => ({ k: double(2) }), (g) => ({ k: g.key('k') }));`), expected: [2322], mentions: '"const"' },
+  { ...snippet('constant-order-key', `export const q = orderBy(t, () => ({ first: ascending(double(2), 'nulls-last'), rest: [] }));`), expected: [2345], mentions: '"const"' },
 ];
 
 const POSITIVE: readonly Snippet[] = [
@@ -101,6 +103,11 @@ export const means_: Result<readonly (number | Null)[], ColumnIssue> | 'other' =
 const inner = Symbol('inner');
 export const nested = compile(letCte(outer, t, (o) => letCte(inner, select(o, (c) => ({ id: c('id') })), (i) => select(i, (c) => ({ id: c('id') })), 'auto'), 'auto'));
 export const crossing = compile(letCte(outer, t, (o) => letCte(inner, t, () => select(o, (c) => ({ id: c('id') })), 'auto'), 'auto'));`,
+  ),
+  snippet(
+    'keys-reading-the-row',
+    `export const grouped = groupBy(t, (c) => ({ k: add(c('x'), double(1)) }), (g) => ({ k: g.key('k'), n: g.count() }));
+export const ordered = orderBy(t, (c) => ({ first: ascending(add(c('x'), double(1)), 'nulls-last'), rest: [] }));`,
   ),
   snippet(
     'precise-effects',
