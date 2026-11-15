@@ -3,7 +3,8 @@
     "target": "ES2024",
     "lib": [
       "ES2025",
-      "ESNext.Array"
+      "ESNext.Array",
+      "ESNext.Collection"
     ],
     "types": [
       "node"

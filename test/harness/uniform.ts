@@ -7,8 +7,8 @@
  * whatever order the engine adds in. The first rows of an order are ordered by all three columns, so tied
  * rows are equal rows, and which of them are kept cannot change the result.
  */
-import { add, double, gt, isNotNull, multiply, subtract } from '../../src/ast/ops.ts';
-import { ascending, descending, groupBy, limit, orderBy, select, table, unordered, where, type Columns, type Readable } from '../../src/ast/relation.ts';
+import { add, double, gt, isNotNull, multiply, subtract, tryCast } from '../../src/ast/ops.ts';
+import { ascending, descending, groupBy, limit, orderBy, select, table, unordered, where, type Columns, type Readable, type RowProjection } from '../../src/ast/relation.ts';
 import type { Effect } from '../../src/types/axes.ts';
 import { column, type ScalarColumnType } from '../../src/types/column.ts';
 import type { ScalarExpr } from '../../src/ast/ops.ts';
@@ -90,21 +90,43 @@ const filtered = (relation: Uniformly, seed: number): Uniformly =>
     }
   });
 
-const projected = (relation: Uniformly, seed: number): Uniformly =>
-  select(relation, (c) => {
-    const second = nextSeed(seed);
-    return { a: valueOf(c, seed), b: valueOf(c, second), c: valueOf(c, nextSeed(second)) };
-  });
+/** A constant of the uniform schema: never NULL, but typed as a value that can be, as TRY_CAST types it. */
+const constantItemOf = (seed: number): ScalarExpr<'DOUBLE', 'nullable', 'const', never, never> => tryCast(constantOf(seed), 'DOUBLE');
 
-const grouped = (relation: Uniformly, seed: number): Uniformly =>
-  groupBy(
-    relation,
-    (c) => ({ a: c(nameOf(seed)) }),
-    (g) => {
-      const second = nextSeed(seed);
-      return { a: g.key('a'), b: g.sum(g.rows(nameOf(second))), c: g.max(g.rows(nameOf(nextSeed(second)))) };
-    },
-  );
+/** A projection's items: values computed from each row, or constants alone, which read nothing of the relation below. */
+const itemsOf = <O>(c: Columns<Uniform, O>, seed: number): RowProjection<Uniform, O, never> => {
+  const second = nextSeed(seed);
+  const third = nextSeed(second);
+  const fourth = nextSeed(third);
+  switch (choose(seed, 4)) {
+    case 0:
+      return { a: constantItemOf(second), b: constantItemOf(third), c: constantItemOf(fourth) };
+    default:
+      return { a: valueOf(c, second), b: valueOf(c, third), c: valueOf(c, fourth) };
+  }
+};
+
+const projected = (relation: Uniformly, seed: number): Uniformly => select(relation, (c) => itemsOf(c, seed));
+
+/** A grouping by one column, or by none: one group of every row, which is one row even when there are no rows. */
+const grouped = (relation: Uniformly, seed: number): Uniformly => {
+  const second = nextSeed(seed);
+  const third = nextSeed(second);
+  switch (choose(nextSeed(third), 3)) {
+    case 0:
+      return groupBy(
+        relation,
+        () => ({}),
+        (g) => ({ a: g.sum(g.rows(nameOf(seed))), b: g.sum(g.rows(nameOf(second))), c: g.max(g.rows(nameOf(third))) }),
+      );
+    default:
+      return groupBy(
+        relation,
+        (c) => ({ a: c(nameOf(seed)) }),
+        (g) => ({ a: g.key('a'), b: g.sum(g.rows(nameOf(second))), c: g.max(g.rows(nameOf(third))) }),
+      );
+  }
+};
 
 /** The first rows of an order by every column; a count no limit accepts leaves the relation as it is. */
 const firstRows = (relation: Uniformly, seed: number): Uniformly => {

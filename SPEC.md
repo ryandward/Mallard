@@ -219,6 +219,9 @@ cumulative).
 
 ## 5. Emission
 
+This is the reference pipeline's emission (`src/emit/doc.ts`), which `compile` still uses. The IR pipeline
+prints DuckDB's parse tree instead (section 6.2).
+
 - SQL is an immutable **document tree**: text leaves, concatenations, joined lists and parameters. Building
   a query composes documents without copying them, and rendering walks the tree once with `map`, `join` and
   `flatMap`; nothing copies a growing accumulator.
@@ -276,6 +279,29 @@ it, and a read of it is judged by that record, never by reading its expression a
 times costs one check. A flaw a read reaches by two paths through a shared binding is reported once. A typed
 caller cannot fail it; it checks Mallard.
 
+### 6.2 Lowering and printing
+
+`lower(program)` (`src/ir/lower.ts`) writes a verified program as DuckDB's own parse tree
+(`src/emit/sql_ast.generated.ts`), in as few SELECTs as SQL allows without computing anything twice. A relation
+read once fuses into the SELECT that reads it where the clause order allows (ARCHITECTURE.md, section 7): a
+filter is a WHERE conjunct, or a HAVING conjunct after a grouping; a projection replaces the select list; a
+grouping is GROUP BY on a SELECT not yet grouped; an order and a limit close it. Fusing substitutes the items of
+the SELECT below, and an item that SELECT computes is substituted only where it is read once: an operator that
+reads it twice, or a filter or an order that reads it at all (the item is already in the select list), reads it
+by name over a subquery instead. A column, a parameter, and in a grouped SELECT a key or an aggregate, are copied
+freely, since DuckDB binds each copy of a key or an aggregate to the one value it equals. So the text grows
+linearly along a chain of projections that each read a column twice. An order names a column by its alias. A
+grouping without keys is `GROUP BY ()`, one row even on no rows, whatever a projection fused into it later keeps.
+A relation read twice is a WITH entry, MATERIALIZED when its rows are not determined.
+
+`print(statement, sources)` (`src/emit/print.ts`) writes the tree as text DuckDB parses back to the same tree.
+Each parameter is written `$n`, numbered from 1 by where the text first writes it, and `print` lists each
+identifier once, n-th. DuckDB binds `$n` to the n-th value whatever order its parser reads the text in, and a
+parameter written twice is one parameter, so a GROUP BY expression that holds one matches its copy in the select
+list; with a `?` for each copy, DuckDB sees two parameters and refuses the query. `emit(query)` (`src/ir/emit.ts`)
+runs reification, the verifier, lowering and printing, and returns the SQL with each `$n`'s value, or what
+refused it.
+
 ## 7. Results
 
 Running a compiled query returns a value, `Ran`:
@@ -330,7 +356,7 @@ elsewhere passes for one. The source carries no schema: a caller describes it an
 | `src/emit/` | the document tree and its rendering, quoting, type rendering, parameters |
 | `src/ast/` | the opaque handles, expression and relation nodes, operators and aggregates, generated operator tables, `letCte` |
 | `src/anf/` | lowering to A-normal form and the scope-validation pass: the reference semantics the IR's lowering is tested against |
-| `src/ir/` | the A-normal-form IR, reification of a query's DAG into it, and the verifier |
+| `src/ir/` | the A-normal-form IR, reification of a query's DAG into it, the verifier, lowering into DuckDB's parse tree, and emission |
 | `src/arrow/` | Arrow schema contracts (phase 2) |
 | `src/node/` | the `@duckdb/node-api` adapter: driver types to DuckType, driver values to raw values, describing a source, running a compiled query, recognizing engine failures by their generated exception classes |
 | `src/index.ts` | the public entry, `mallard` |

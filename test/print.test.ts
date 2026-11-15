@@ -1,8 +1,8 @@
 /**
  * The SQL printer, held to the live engine. Every tree of the AST corpus (`harness/sql_ast_corpus.ts`) prints as text
  * that DuckDB parses back to exactly the JSON the generated writer writes for the tree, positions aside and each
- * `named_param_map` taken as a set, with one parameter listed for each `?`, in the order the text writes them. That
- * holds for VALUES and RESPECT NULLS too, which DuckDB's own printing (`json_deserialize_sql`) changes. A tree the
+ * `named_param_map` taken as a set, with each parameter written `$n` and listed once, n-th. That holds for VALUES
+ * and RESPECT NULLS too, which DuckDB's own printing (`json_deserialize_sql`) changes. A tree the
  * parser never makes prints as text DuckDB reads as the tree it does make, where that tree means the same, and as no
  * SQL, with what has none and why, where no tree does.
  */
@@ -66,7 +66,11 @@ const outcomeOf = async (connection: DuckDBConnection, name: string, tree: Selec
 
 const PARAMETER = /"class":"PARAMETER"/gu;
 
-/** The identifiers DuckDB gives the `?`s of a tree's text: 1, 2 and on, in the order the text writes them, one for each parameter of the tree. */
+/**
+ * The identifiers `print` lists for a tree DuckDB made of text with a `?` for each parameter: 1, 2 and on, one for each
+ * parameter of the tree. DuckDB numbered the `?`s in the order the text writes them, and `print` numbers each
+ * parameter by where its text first writes it, so the numbers come back as they were.
+ */
 const numbered = (json: string): readonly string[] => [...json.matchAll(PARAMETER)].reduce<readonly string[]>((sofar) => [...sofar, `${sofar.length + 1}`], []);
 
 /** What printing a tree must come to: the JSON the writer writes for `parses`, the tree DuckDB makes of the text. */
@@ -120,7 +124,7 @@ const NORMALIZED: readonly Normalized[] = [
     parameters: [],
   },
   {
-    name: "?s come back numbered from 1 in the order the text writes them, and print lists the tree's identifiers, which the caller binds by",
+    name: "parameters come back numbered from 1 in the order the text first writes them, and print lists the tree's identifiers in that order, which the caller binds by",
     tree: { node: select([parameter('9'), parameter('4')], EMPTY), named_param_map: [] },
     parses: {
       node: select([parameter('1'), parameter('2')], EMPTY),
@@ -130,6 +134,18 @@ const NORMALIZED: readonly Normalized[] = [
       ],
     },
     parameters: ['9', '4'],
+  },
+  {
+    name: 'a parameter the tree holds twice comes back as one parameter, written with one number, and print lists it once',
+    tree: { node: select([parameter('x'), parameter('y'), parameter('x')], EMPTY), named_param_map: [] },
+    parses: {
+      node: select([parameter('1'), parameter('2'), parameter('1')], EMPTY),
+      named_param_map: [
+        { key: '1', value: 1 },
+        { key: '2', value: 2 },
+      ],
+    },
+    parameters: ['x', 'y'],
   },
   {
     name: 'an alias where SQL has no place for one comes back without it',
@@ -176,15 +192,15 @@ const RAW = new UnverifiedSql('SELECT 1 AS a -- the caller ends with a comment',
 const rawUnder = (alias: string) => subquery(alias, select([named('a', integer('1'))], EMPTY));
 
 describe('the SQL printer', () => {
-  it('prints every tree of the corpus as text DuckDB parses back to the same tree, listing each ? in text order', async () => {
+  it('prints every tree of the corpus as text DuckDB parses back to the same tree, listing each parameter once, by its number', async () => {
     const outcomes = await withEngine((connection) => inOrder(CASES, (each: Case) => outcomeOf(connection, each.name, each.statement, NO_SOURCES)));
     expect(outcomes).toEqual(CASES.map((each) => expectedOf(each.name, each.statement)));
   });
 
-  it('lists each parameter by its identifier, in the order the text writes it, whatever the identifiers say', () => {
+  it('numbers each parameter by where the text first writes it, whatever the identifiers say', () => {
     // The writer writes LIMIT before the select list, so the order of the text is not the order of the JSON.
     const tree: SelectStatement = { node: { ...select([named('p', parameter('second'))], table('t')), modifiers: [limit(parameter('first'))] }, named_param_map: [] };
-    expect(print(tree, NO_SOURCES)).toEqual({ printed: 'sql', sql: 'SELECT ? AS "p" FROM "t" LIMIT ?', parameters: ['second', 'first'] });
+    expect(print(tree, NO_SOURCES)).toEqual({ printed: 'sql', sql: 'SELECT $1 AS "p" FROM "t" LIMIT $2', parameters: ['second', 'first'] });
   });
 
   it('prints a tree the parser never makes as text DuckDB reads as the tree it does make, which means the same', async () => {

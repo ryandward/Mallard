@@ -108,6 +108,19 @@ their tests:
   behavior with the line that does it, and fails on any other disagreement.
 - `list_resize` given a VARIANT and `decimal_division` given two integers raise INTERNAL where a refusal belongs.
 
+**What block fusion found,** each in `src/ir/lower.ts`, `src/emit/print.ts` or their tests:
+
+- A `?` written twice is two parameters, so a GROUP BY expression holding one never matches its copy in the
+  select list, and DuckDB refuses the query ("must appear in the GROUP BY clause"). `$1` written twice is one
+  parameter, and matches. DuckDB indexes `?` and named parameters in the order its transformer reads them, but
+  `$n` by its number, whatever that order is (`peg/transformer/transform_expression.cpp`).
+- DuckDB refuses a parameter as a GROUP BY or ORDER BY expression (ParameterNotAllowedException), reads an
+  integer constant there as a position in the select list, and refuses a non-integer constant in ORDER BY.
+- An unqualified name in ORDER BY binds to the select-list item of that alias before any column of FROM
+  (`OrderBinder::TryGetProjectionReference`); so does a name qualified by a table called `alias`.
+- `GROUP BY ()` is one empty grouping set, and returns one row even when there are no rows. Without it, a SELECT
+  is an aggregate only while its select list or HAVING holds one.
+
 **Why resolution is a rule, not a table.** Enumerating every argument tuple the implicit casts allow is
 5,263,449 engine probes, about 43 minutes at half a millisecond each; eight high-arity functions account for
 most of it (`to_aggregate_state` with five arguments alone is 1,620,000), and a table that size could not be a
@@ -218,8 +231,15 @@ section 5 after it.
 2. **Common subexpressions.** Merge structurally equal pure bindings, relations and expressions alike.
 3. **Linear inlining.** Substitute every binding used once into its consumer, whatever its purity: it is
    evaluated once either way.
-4. **Block fusion.** Compose operators into SELECT blocks by the algebra below. A projection is substituted into
-   its consumer only where every item it duplicates is pure; a volatile item stays bound.
+4. **Block fusion.** Compose operators into SELECT blocks by the algebra below. Fusing substitutes the items of
+   the block below into the operator's expressions, and substitution never computes an item twice: an item the
+   block below computes is substituted only where it is read once, and an operator that keeps the select list (a
+   filter, an order) must not read it at all. Copying a column, a parameter, or in a grouped block a key or an
+   aggregate computes nothing, since DuckDB binds each copy to the one value it equals. This keeps a volatile
+   item to one evaluation, and the text linear along a chain of projections that each read a column twice,
+   which free substitution doubles at every step. (Amended in Step 3. The rule was "a projection is substituted
+   only where every item it duplicates is pure", which let a pure item be computed twice in one block, against
+   the normal form below.)
 5. **Sharing.** A binding used two or more times becomes a WITH entry. A pure, deterministic one gets no hint:
    the WITH keeps the text linear in the size of the DAG, and DuckDB may inline or materialize it, both correct.
    A volatile, side-effecting or nondeterministic one is MATERIALIZED. That is required, not tuning: DuckDB 2.0
@@ -238,17 +258,21 @@ allows:
 
 | Operator on a block | Fuses into | When the block has |
 |---|---|---|
-| filter | WHERE | no grouping, window, DISTINCT or LIMIT |
-| filter | HAVING | grouping, but no window, DISTINCT or LIMIT |
-| filter | QUALIFY | windows, but no DISTINCT or LIMIT |
-| projection | SELECT, by substitution | only pure items to duplicate |
-| grouping | GROUP BY | no grouping, window, DISTINCT or LIMIT |
+| filter | WHERE | no grouping, window, DISTINCT or LIMIT, and the filter reads no computed item |
+| filter | HAVING | grouping, but no window, DISTINCT or LIMIT, and the filter reads no computed item |
+| filter | QUALIFY | windows, but no DISTINCT or LIMIT, and the filter reads no computed item |
+| projection | SELECT, by substitution | no LIMIT, and the projection reads no computed item twice |
+| grouping | GROUP BY | no grouping, window, DISTINCT or LIMIT, no computed item read twice, and no key a bare parameter |
 | window | the block's windows | no DISTINCT or LIMIT |
 | distinct | DISTINCT | no ORDER BY or LIMIT |
-| order, limit | ORDER BY, LIMIT | anything; they close the block |
+| order, limit | ORDER BY, LIMIT | no LIMIT, and the order reads no computed item; they close the block |
 
 Anything else starts a new block that reads the old one in FROM, inline when the old one is used once and as a
-WITH entry when it is shared.
+WITH entry when it is shared. An order names a column by its alias, which DuckDB binds to that item before
+anything else, so ordering by a column never copies it. A key that would be a bare parameter is grouped by name
+over a new block, since DuckDB refuses a parameter in GROUP BY. A grouping without keys is `GROUP BY ()`, one
+grouping set with nothing in it: it is one row even on no rows, and stays an aggregate whatever a projection
+fused into it later keeps.
 
 **The normal form,** checked by a test on every compiled query:
 

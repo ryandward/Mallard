@@ -1,7 +1,10 @@
 /**
  * SQL text for DuckDB v2.0.0's SELECT parse tree (`sql_ast.generated.ts`), written so that DuckDB's parser reads it
- * back as the same tree. Names are quoted and strings are literals (`quote.ts`). Each parameter is written `?`, and
- * `print` lists their identifiers in the order the text writes them, which is the order DuckDB binds `?` in.
+ * back as the same tree. Names are quoted and strings are literals (`quote.ts`). Each parameter is written `$n`,
+ * numbered from 1 in the order the text first writes it, and `print` lists each identifier once, by its number.
+ * DuckDB binds `$n` to the n-th value whatever order its parser reads the text in, and a parameter the tree holds
+ * twice is one parameter to DuckDB, so an expression that holds it matches its copy in GROUP BY. A `?` written for
+ * each would be two parameters, and the copies would not match.
  *
  * Parentheses follow DuckDB's PEG grammar (`expression.gram`) and its transformer. Each printed form is an instance
  * of one grammar rule, and the rules bind more or less tightly (`BINDS`); an operand whose form binds more loosely
@@ -12,8 +15,8 @@
  * appends a statement's ORDER BY and LIMIT to those of the query it holds.
  *
  * A tree the parser never makes prints, where it can, as text DuckDB reads as another tree with the same meaning:
- * AND inside AND, and a UNION first inside the same UNION, come back merged; `?`s come back numbered from 1 in text
- * order; NOT IN and NOT EXISTS come back as NOT around IN and EXISTS; a comma join outside a FROM list comes back as
+ * AND inside AND, and a UNION first inside the same UNION, come back merged; parameters come back with their numbers
+ * as their identifiers; NOT IN and NOT EXISTS come back as NOT around IN and EXISTS; a comma join outside a FROM list comes back as
  * CROSS JOIN, and nothing in DuckDB but `JoinRef::ToString` reads which it was; and an alias on an expression SQL has
  * no place for is dropped, since DuckDB names nothing by it but a `struct_pack` field. Where no text means the same,
  * `print` writes none and says what in the tree has none.
@@ -22,6 +25,7 @@
  * as that text in parentheses, under the table's alias, or under its name when it has none.
  */
 import type { UnverifiedSql } from '../ast/relation.ts';
+import { gather } from '../types/result.ts';
 import { identifier, stringLiteral } from './quote.ts';
 import {
   writeParsedExpression,
@@ -74,26 +78,34 @@ import {
   type WindowExpression,
 } from './sql_ast.generated.ts';
 
-/** Printed text: its SQL, the identifier of each `?` in it in the order it writes them, and what in the tree has no SQL. */
+/** A piece of printed text: SQL as it is, or a parameter, by the identifier the tree gives it, numbered once the text is whole. */
+type Chunk = { readonly chunk: 'sql'; readonly sql: string } | { readonly chunk: 'parameter'; readonly identifier: string };
+
+/** Printed text: its SQL and parameters in the order it writes them, and what in the tree has no SQL. */
 interface Part {
-  readonly sql: string;
-  readonly parameters: readonly string[];
+  readonly chunks: readonly Chunk[];
   readonly missing: readonly string[];
 }
 
 /** A piece of printed text: SQL written as it is, or a part already printed. */
 type Word = string | Part;
 
-const partOf = (word: Word): Part => (typeof word === 'string' ? { sql: word, parameters: [], missing: [] } : word);
+const partOf = (word: Word): Part => (typeof word === 'string' ? { chunks: [{ chunk: 'sql', sql: word }], missing: [] } : word);
 
 /** Words in order, with `separator` between each two. */
 const joined = (words: readonly Word[], separator: string): Part => {
   const parts = words.map(partOf);
-  return {
-    sql: parts.map((part) => part.sql).join(separator),
-    parameters: parts.flatMap((part) => part.parameters),
-    missing: parts.flatMap((part) => part.missing),
-  };
+  const between: readonly Chunk[] = [{ chunk: 'sql', sql: separator }];
+  const gathered = gather(parts);
+  switch (gathered.gathered) {
+    case 'none':
+      return { chunks: [], missing: [] };
+    case 'some':
+      return {
+        chunks: [...gathered.items.first.chunks, ...gathered.items.rest.flatMap((part: Part) => [...between, ...part.chunks])],
+        missing: parts.flatMap((part) => part.missing),
+      };
+  }
 };
 
 const phrase = (...words: readonly Word[]): Part => joined(words, '');
@@ -101,20 +113,42 @@ const phrase = (...words: readonly Word[]): Part => joined(words, '');
 const NOTHING = phrase();
 
 /** No SQL here, and why: what in the tree DuckDB's parser never makes, and no text means the same as. */
-const missing = (why: string): Part => ({ sql: '', parameters: [], missing: [why] });
+const missing = (why: string): Part => ({ chunks: [], missing: [why] });
 
-/** A parameter: written `?`, and listed by its identifier. */
-const placeholder = (name: string): Part => ({ sql: '?', parameters: [name], missing: [] });
+/** A parameter: written `$n` once the text is whole, and listed by its identifier. */
+const placeholder = (identifier: string): Part => ({ chunks: [{ chunk: 'parameter', identifier }], missing: [] });
 
 const parenthesized = (inner: Word): Part => phrase('(', inner, ')');
 
 /**
- * What `print` makes of a tree: SQL text with the identifier of each `?` in it, in the order the text writes them; or
- * no SQL, because the tree holds something that no SQL text parses to, with each such thing and why.
+ * What `print` makes of a tree: SQL text, with the identifier of each parameter `$n` in it listed n-th; or no SQL,
+ * because the tree holds something that no SQL text parses to, with each such thing and why.
  */
 export type Printed =
   | { readonly printed: 'sql'; readonly sql: string; readonly parameters: readonly string[] }
   | { readonly printed: 'no-sql'; readonly reasons: readonly [string, ...string[]] };
+
+/** Whole text: its SQL, each parameter numbered by where the text first writes it, and the identifiers in number order. */
+interface Numbered {
+  readonly sql: string;
+  readonly parameters: readonly string[];
+}
+
+const numberedOf = (chunks: readonly Chunk[]): Numbered => {
+  const numbers = new Map<string, number>();
+  const pieces: string[] = [];
+  for (const chunk of chunks) {
+    switch (chunk.chunk) {
+      case 'sql':
+        pieces.push(chunk.sql);
+        break;
+      case 'parameter':
+        pieces.push(`$${numbers.getOrInsert(chunk.identifier, numbers.size + 1)}`);
+        break;
+    }
+  }
+  return { sql: pieces.join(''), parameters: [...numbers.keys()] };
+};
 
 const printedOf = (part: Part): Printed =>
   [...new Set(part.missing)].reduce<Printed>(
@@ -126,7 +160,7 @@ const printedOf = (part: Part): Printed =>
           return { printed: 'no-sql', reasons: [...sofar.reasons, reason] };
       }
     },
-    { printed: 'sql', sql: part.sql, parameters: part.parameters },
+    { printed: 'sql', ...numberedOf(part.chunks) },
   );
 
 /** SQL a caller wrote (`mallard/unsafe`), by the one-part table name a tree reads it under. An empty map means none. */

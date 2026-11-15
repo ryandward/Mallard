@@ -1,29 +1,70 @@
 /**
- * Lowering: a program in A-normal form, into DuckDB 2.0's own parse tree (`src/emit/sql_ast.generated.ts`).
- * This lowering rewrites nothing. It is the IR's counterpart of `src/anf/compile.ts`: each relation binding is
- * one SELECT, bound in a WITH entry under the binding's name and reading the binding before it as `t`, and an
- * expression is written out in full wherever it is read. The passes of ARCHITECTURE.md, section 7, decide what
- * to fuse, share and materialize; this lowering is the baseline they are tested against.
+ * Lowering: a program in A-normal form, into DuckDB 2.0's own parse tree (`src/emit/sql_ast.generated.ts`), in as
+ * few SELECTs as SQL allows without computing anything twice (ARCHITECTURE.md, section 7, passes 3 to 5).
  *
- * A parameter is DuckDB's VALUE_PARAMETER, its identifier naming the parameter it binds. A raw source
- * (`mallard/unsafe`) is a one-part BASE_TABLE named for the binding that reads it, which the printer writes as
- * the raw text in parentheses. A name the program reads and does not bind is an issue, not a guess: lowering
- * runs on verified programs, and says so when it is handed another.
+ * A relation read once fuses into the SELECT that reads it, where the order of a SELECT's clauses (FROM, WHERE,
+ * GROUP BY, HAVING, SELECT, ORDER BY, LIMIT) allows: a filter becomes a WHERE conjunct, or a HAVING conjunct after
+ * a grouping; a projection replaces the SELECT list; a grouping becomes GROUP BY on a SELECT not yet grouped; an
+ * order and a limit close the SELECT. Fusing is substitution: an operator's expressions read the columns of the
+ * SELECT below as that SELECT computes them.
+ *
+ * Substitution never computes an item twice. An item the SELECT below computes is substituted where it is read
+ * once; an operator that keeps the SELECT list, a filter or an order, already has the item there, so reading it at
+ * all would compute it again. Copying a column, a parameter, or in a grouped SELECT a key or an aggregate, computes
+ * nothing: DuckDB binds each copy of a key or an aggregate to the one value it equals. Without this rule, a chain
+ * of projections that each read a column twice would double the text at every step. An order names a column by its
+ * alias, which DuckDB binds to that item before anything else (`OrderBinder::TryGetProjectionReference`), so it
+ * copies nothing. A key written as a bare parameter is grouped by name over a subquery instead, since DuckDB refuses
+ * a parameter in GROUP BY (`GroupBinder`). Where the clause order or these rules forbid fusing, the SELECT below
+ * becomes a subquery the next one reads by name.
+ *
+ * A relation read twice is a WITH entry, MATERIALIZED when its rows are not determined: DuckDB 2.0 may inline any
+ * other (`cte_inlining.cpp`), and inlined, it would be evaluated again for each read. A parameter is DuckDB's
+ * PARAMETER, its identifier naming the parameter it binds. A raw source (`mallard/unsafe`) is a one-part
+ * BASE_TABLE named for the binding that reads it, which the printer writes as the raw text in parentheses. Nested
+ * ANDs and ORs are merged, as DuckDB's parser merges them. A name the program reads without binding it is an issue,
+ * never a guess.
  */
-import type { Group } from '../ast/expr.ts';
+import type { BinaryOperator } from '../ast/expr.ts';
 import type { Limit, Origin, UnverifiedSql } from '../ast/relation.ts';
 import type { AnyParam } from '../emit/param.ts';
-import type { CommonTableExpressionInfo, Entry, FunctionExpression, OrderByNode, ParsedExpression, ResultModifier, SelectNode, SelectStatement, TableRef, TypeExpression } from '../emit/sql_ast.generated.ts';
-import type { BinaryOperator } from '../ast/expr.ts';
+import type {
+  CommonTableExpressionInfo,
+  CTEMaterialize,
+  Entry,
+  FunctionExpression,
+  Nullable,
+  OrderByNode,
+  ParsedExpression,
+  ResultModifier,
+  SelectNode,
+  SelectStatement,
+  TableRef,
+  TypeExpression,
+} from '../emit/sql_ast.generated.ts';
 import { SCALAR_SQL } from '../types/catalog.generated.ts';
 import type { DuckType } from '../types/duck_type.ts';
-import { all, andThen, failed, gather, itemsOf, map, ok, type Result } from '../types/result.ts';
-import { atomsOfBody, atomsOfOperation, atomsOfRelation, type Atom, type ExpressionBinding, type ExpressionName, type NamedAtom, type Operation, type OrderAtom, type Program, type RelationBinding, type RelationName } from './ir.ts';
+import { all, andThen, failed, gather, itemsOf, map, ok, type NonEmpty, type Result } from '../types/result.ts';
+import {
+  atomsOfBody,
+  atomsOfOperation,
+  atomsOfRelation,
+  type Atom,
+  type ExpressionBinding,
+  type ExpressionName,
+  type NamedAtom,
+  type Operation,
+  type OrderAtom,
+  type Program,
+  type RelationBinding,
+  type RelationName,
+} from './ir.ts';
 
 /** A name the program reads without binding it: lowering met a program the verifier would refuse. */
 export type LowerIssue =
   | { readonly issue: 'unbound-relation'; readonly name: RelationName }
   | { readonly issue: 'unbound-expression'; readonly name: ExpressionName }
+  | { readonly issue: 'unbound-column'; readonly column: string }
   | { readonly issue: 'unbound-key'; readonly key: string }
   | { readonly issue: 'unbound-parameter' }
   | { readonly issue: 'empty-output'; readonly at: RelationName };
@@ -35,10 +76,9 @@ export interface Lowered {
   readonly raw: ReadonlyMap<string, UnverifiedSql>;
 }
 
-/** What lowering reads by name: expressions, each grouping's keys, and each parameter's identifier. */
+/** What lowering reads by name: expressions, and each parameter's identifier. */
 interface Lowering {
   readonly expressions: ReadonlyMap<ExpressionName, ExpressionBinding>;
-  readonly keys: ReadonlyMap<Group, readonly NamedAtom[]>;
   readonly identifiers: ReadonlyMap<AnyParam, string>;
 }
 
@@ -50,10 +90,13 @@ const seenIn = <K, B>(bindings: ReadonlyMap<K, B>, key: K): Seen<B> => {
   return binding === undefined ? { seen: 'no' } : { seen: 'yes', binding };
 };
 
-/** Every SELECT reads its one input as this alias. */
+/** Every SELECT reads what it reads as this alias. */
 const ROW = 't';
 
 const columnOf = (name: string): ParsedExpression => ({ class: 'COLUMN_REF', alias: '', column_names: [ROW, name] });
+
+/** A name alone, which DuckDB reads in ORDER BY as the item of that alias. */
+const aliasOf = (name: string): ParsedExpression => ({ class: 'COLUMN_REF', alias: '', column_names: [name] });
 
 const aliased = (expression: ParsedExpression, alias: string): ParsedExpression => ({ ...expression, alias });
 
@@ -119,6 +162,22 @@ const COMPARISONS = {
   '>=': 'COMPARE_GREATERTHANOREQUALTO',
 } as const;
 
+type Junction = 'CONJUNCTION_AND' | 'CONJUNCTION_OR';
+
+/** The operands of a conjunction, its nested conjunctions of the same kind merged, as DuckDB's parser merges them. */
+const operandsOf = (kind: Junction, expression: ParsedExpression): readonly ParsedExpression[] =>
+  expression.class === 'CONJUNCTION' && expression.type === kind ? expression.children.flatMap((child) => operandsOf(kind, child)) : [expression];
+
+const junctionOf = (kind: Junction, first: ParsedExpression, rest: readonly ParsedExpression[]): ParsedExpression => {
+  const merged = gather([first, ...rest].flatMap((operand) => operandsOf(kind, operand)));
+  switch (merged.gathered) {
+    case 'none':
+      return first;
+    case 'some':
+      return merged.items.rest.length === 0 ? merged.items.first : { class: 'CONJUNCTION', type: kind, alias: '', children: [merged.items.first, ...merged.items.rest] };
+  }
+};
+
 /** Arithmetic is a function DuckDB calls an operator; a comparison and a conjunction are their own classes. */
 const binaryExpression = (operator: BinaryOperator, left: ParsedExpression, right: ParsedExpression): ParsedExpression => {
   switch (operator) {
@@ -137,11 +196,37 @@ const binaryExpression = (operator: BinaryOperator, left: ParsedExpression, righ
     case '>=':
       return { class: 'COMPARISON', type: COMPARISONS[operator], alias: '', left, right };
     case 'AND':
-      return { class: 'CONJUNCTION', type: 'CONJUNCTION_AND', alias: '', children: [left, right] };
+      return junctionOf('CONJUNCTION_AND', left, [right]);
     case 'OR':
-      return { class: 'CONJUNCTION', type: 'CONJUNCTION_OR', alias: '', children: [left, right] };
+      return junctionOf('CONJUNCTION_OR', left, [right]);
   }
 };
+
+const operatorOf = (type: 'OPERATOR_NOT' | 'OPERATOR_IS_NULL' | 'OPERATOR_IS_NOT_NULL', operand: ParsedExpression): ParsedExpression => ({ class: 'OPERATOR', type, alias: '', children: [operand] });
+
+/**
+ * What copying an expression costs. A column of what the SELECT reads costs nothing, nor does a parameter, which
+ * is written apart because DuckDB refuses one in GROUP BY. In a grouped SELECT, a key or an aggregate is bound:
+ * DuckDB binds each copy to the one group value or aggregate it equals. Anything else is computed again wherever it
+ * is copied.
+ */
+type Shape = 'column' | 'parameter' | 'bound' | 'computed';
+
+/** An expression written for a SELECT: its shape, and each computed item of the SELECT below that it reads, once per read. */
+interface Written {
+  readonly expression: ParsedExpression;
+  readonly shape: Shape;
+  readonly reads: readonly string[];
+}
+
+/** An expression computed from written operands, which reads what they read. */
+const computed = (operands: readonly Written[], expression: ParsedExpression): Written => ({ expression, shape: 'computed', reads: operands.flatMap((operand) => operand.reads) });
+
+/** How a SELECT's expressions read: each column of what it reads, and each key of its grouping, by name. */
+interface Resolve {
+  readonly column: (name: string) => Result<Written, LowerIssue>;
+  readonly key: (name: string) => Result<Written, LowerIssue>;
+}
 
 const parameterOf = (param: AnyParam, lowering: Lowering): Result<ParsedExpression, LowerIssue> => {
   const seen = seenIn(lowering.identifiers, param);
@@ -153,90 +238,371 @@ const parameterOf = (param: AnyParam, lowering: Lowering): Result<ParsedExpressi
   }
 };
 
-/** A group key, as the row expression that computes it. */
-const keyOf = (group: Group, key: string, lowering: Lowering): Result<ParsedExpression, LowerIssue> => {
-  const seen = seenIn(lowering.keys, group);
-  switch (seen.seen) {
-    case 'no':
-      return failed({ issue: 'unbound-key', key });
-    case 'yes': {
-      const named = gather(seen.binding.filter((each) => each.name === key));
-      switch (named.gathered) {
-        case 'none':
-          return failed({ issue: 'unbound-key', key });
-        case 'some':
-          return atomExpression(named.items.first.value, lowering);
-      }
-    }
-  }
-};
-
-const atomExpression = (atom: Atom, lowering: Lowering): Result<ParsedExpression, LowerIssue> => {
+const atomWritten = (atom: Atom, resolve: Resolve, lowering: Lowering): Result<Written, LowerIssue> => {
   switch (atom.atom) {
     case 'column':
-      return ok(columnOf(atom.name));
+      return resolve.column(atom.name);
     case 'key':
-      return keyOf(atom.group, atom.name, lowering);
+      return resolve.key(atom.name);
     case 'param':
-      return parameterOf(atom.param, lowering);
+      return map(parameterOf(atom.param, lowering), (expression): Written => ({ expression, shape: 'parameter', reads: [] }));
     case 'expression': {
       const seen = seenIn(lowering.expressions, atom.name);
       switch (seen.seen) {
         case 'no':
           return failed({ issue: 'unbound-expression', name: atom.name });
         case 'yes':
-          return operationExpression(seen.binding.operation, lowering);
+          return operationWritten(seen.binding.operation, resolve, lowering);
       }
     }
   }
 };
 
-const operatorOf = (type: 'OPERATOR_NOT' | 'OPERATOR_IS_NULL' | 'OPERATOR_IS_NOT_NULL', operand: ParsedExpression): ParsedExpression => ({ class: 'OPERATOR', type, alias: '', children: [operand] });
-
-const operationExpression = (operation: Operation, lowering: Lowering): Result<ParsedExpression, LowerIssue> => {
+const operationWritten = (operation: Operation, resolve: Resolve, lowering: Lowering): Result<Written, LowerIssue> => {
   switch (operation.op) {
     case 'binary':
-      return andThen(atomExpression(operation.left, lowering), (left) => map(atomExpression(operation.right, lowering), (right) => binaryExpression(operation.operator, left, right)));
+      return andThen(atomWritten(operation.left, resolve, lowering), (left) =>
+        map(atomWritten(operation.right, resolve, lowering), (right) => computed([left, right], binaryExpression(operation.operator, left.expression, right.expression))),
+      );
     case 'not':
-      return map(atomExpression(operation.operand, lowering), (operand) => operatorOf('OPERATOR_NOT', operand));
+      return map(atomWritten(operation.operand, resolve, lowering), (operand) => computed([operand], operatorOf('OPERATOR_NOT', operand.expression)));
     case 'is-null':
-      return map(atomExpression(operation.operand, lowering), (operand) => operatorOf('OPERATOR_IS_NULL', operand));
+      return map(atomWritten(operation.operand, resolve, lowering), (operand) => computed([operand], operatorOf('OPERATOR_IS_NULL', operand.expression)));
     case 'is-not-null':
-      return map(atomExpression(operation.operand, lowering), (operand) => operatorOf('OPERATOR_IS_NOT_NULL', operand));
+      return map(atomWritten(operation.operand, resolve, lowering), (operand) => computed([operand], operatorOf('OPERATOR_IS_NOT_NULL', operand.expression)));
     case 'cast':
-      return map(atomExpression(operation.operand, lowering), (child): ParsedExpression => ({ class: 'CAST', alias: '', child, try_cast: false, type_expr: typeExpression(operation.type, '') }));
+      return map(atomWritten(operation.operand, resolve, lowering), (operand) =>
+        computed([operand], { class: 'CAST', alias: '', child: operand.expression, try_cast: false, type_expr: typeExpression(operation.type, '') }),
+      );
     case 'try-cast':
-      return map(atomExpression(operation.operand, lowering), (child): ParsedExpression => ({ class: 'CAST', alias: '', child, try_cast: true, type_expr: typeExpression(operation.type, '') }));
+      return map(atomWritten(operation.operand, resolve, lowering), (operand) =>
+        computed([operand], { class: 'CAST', alias: '', child: operand.expression, try_cast: true, type_expr: typeExpression(operation.type, '') }),
+      );
     case 'coalesce':
-      return andThen(atomExpression(operation.operands.first, lowering), (first) =>
-        map(all(operation.operands.rest.map((atom) => atomExpression(atom, lowering))), (rest): ParsedExpression => ({ class: 'OPERATOR', type: 'OPERATOR_COALESCE', alias: '', children: [first, ...rest] })),
+      return andThen(atomWritten(operation.operands.first, resolve, lowering), (first) =>
+        map(all(operation.operands.rest.map((atom) => atomWritten(atom, resolve, lowering))), (rest) =>
+          computed([first, ...rest], { class: 'OPERATOR', type: 'OPERATOR_COALESCE', alias: '', children: [first.expression, ...rest.map((operand) => operand.expression)] }),
+        ),
       );
     case 'count-rows':
-      return ok(functionCall('count_star', [], false));
+      return ok({ expression: functionCall('count_star', [], false), shape: 'bound', reads: [] });
     case 'aggregate':
-      return map(atomExpression(operation.argument, lowering), (argument) => functionCall(operation.function, [argument], false));
+      return map(atomWritten(operation.argument, resolve, lowering), (argument): Written => ({ expression: functionCall(operation.function, [argument.expression], false), shape: 'bound', reads: argument.reads }));
   }
 };
 
-/** A SELECT's list: each output column, under its name; DuckDB refuses an empty one, and so does this. */
-const selectListOf = (items: readonly Result<ParsedExpression, LowerIssue>[], at: RelationName): Result<SelectNode['select_list'], LowerIssue> =>
-  andThen(all(items), (expressions) => {
-    const gathered = gather(expressions);
-    switch (gathered.gathered) {
-      case 'none':
-        return failed({ issue: 'empty-output', at });
-      case 'some':
-        return ok([gathered.items.first, ...gathered.items.rest]);
-    }
-  });
+/** An output column of a SELECT: its name, the expression computing it, and what copying that expression costs. */
+interface Item {
+  readonly name: string;
+  readonly expression: ParsedExpression;
+  readonly shape: Shape;
+}
 
-const namedItems = (items: readonly NamedAtom[], lowering: Lowering): readonly Result<ParsedExpression, LowerIssue>[] =>
-  items.map((item) => map(atomExpression(item.value, lowering), (expression) => aliased(expression, item.name)));
+type Grouping = { readonly grouped: 'no' } | { readonly grouped: 'yes'; readonly keys: readonly ParsedExpression[] };
 
-/** Each column of a relation's input, read through under its own name. */
-const passedThrough = (binding: RelationBinding): readonly Result<ParsedExpression, LowerIssue>[] => binding.columns.map((output) => ok(aliased(columnOf(output.name), output.name)));
+/** A SELECT's ORDER BY and LIMIT, which close it: nothing after them fuses into it. */
+type Closing = { readonly closed: 'no' } | { readonly closed: 'yes'; readonly orders: readonly OrderByNode[]; readonly limit: Nullable<ParsedExpression> };
+
+/** A SELECT being built: what it reads, its clauses so far, and its output columns. */
+interface Block {
+  readonly from: TableRef;
+  readonly where: readonly ParsedExpression[];
+  readonly grouping: Grouping;
+  readonly having: readonly ParsedExpression[];
+  readonly items: NonEmpty<Item>;
+  readonly closing: Closing;
+}
 
 const tableNamed = (path: readonly string[]): TableRef => ({ type: 'BASE_TABLE', alias: ROW, column_name_alias: [], qualified_name: { path } });
+
+const readItem = (name: string): Item => ({ name, expression: columnOf(name), shape: 'column' });
+
+/** A block that reads `from` and outputs each of its columns as it is. */
+const readThrough = (from: TableRef, names: NonEmpty<string>): Block => ({
+  from,
+  where: [],
+  grouping: { grouped: 'no' },
+  having: [],
+  items: { first: readItem(names.first), rest: names.rest.map(readItem) },
+  closing: { closed: 'no' },
+});
+
+/** The reads a copy of an item counts: one for an item computed again wherever it is copied, none for any other. */
+const readsOfCopy = (item: Item): readonly string[] => {
+  switch (item.shape) {
+    case 'column':
+    case 'parameter':
+    case 'bound':
+      return [];
+    case 'computed':
+      return [item.name];
+  }
+};
+
+/** A column of a block, as the block computes it. */
+const itemNamed = (block: Block, name: string): Result<Item, LowerIssue> => {
+  const named = gather(itemsOf(block.items).filter((item) => item.name === name));
+  switch (named.gathered) {
+    case 'none':
+      return failed({ issue: 'unbound-column', column: name });
+    case 'some':
+      return ok(named.items.first);
+  }
+};
+
+/** A column of a block, copied: written as the block computes it. */
+const copied = (block: Block, name: string): Result<Written, LowerIssue> => map(itemNamed(block, name), (item): Written => ({ expression: item.expression, shape: item.shape, reads: readsOfCopy(item) }));
+
+/** How an operator over a block reads it, outside any grouping: each column as the block computes it. */
+const rowsResolve = (block: Block): Resolve => ({
+  column: (name) => copied(block, name),
+  key: (name) => failed({ issue: 'unbound-key', key: name }),
+});
+
+/** A grouping's key, written. */
+interface WrittenKey {
+  readonly name: string;
+  readonly written: Written;
+}
+
+/** How a grouping's items read: rows, inside aggregates, as the block computes them; keys as bound copies of the GROUP BY expression. */
+const groupResolve = (block: Block, keys: readonly WrittenKey[]): Resolve => ({
+  column: (name) => copied(block, name),
+  key: (name) => {
+    const named = gather(keys.filter((key) => key.name === name));
+    switch (named.gathered) {
+      case 'none':
+        return failed({ issue: 'unbound-key', key: name });
+      case 'some':
+        return ok({ expression: named.items.first.written.expression, shape: 'bound', reads: [] });
+    }
+  },
+});
+
+/** A conjunction of conjuncts, absent when there are none. */
+const conjunctionOfAll = (expressions: readonly ParsedExpression[]): Nullable<ParsedExpression> => {
+  const gathered = gather(expressions);
+  switch (gathered.gathered) {
+    case 'none':
+      return { present: 'no' };
+    case 'some':
+      return { present: 'yes', value: junctionOf('CONJUNCTION_AND', gathered.items.first, gathered.items.rest) };
+  }
+};
+
+const limitModifiers = (limit: Nullable<ParsedExpression>): readonly ResultModifier[] => {
+  switch (limit.present) {
+    case 'no':
+      return [];
+    case 'yes':
+      return [{ type: 'LIMIT_MODIFIER', limit, offset: { present: 'no' }, limit_type: 'ROW_COUNT' }];
+  }
+};
+
+const modifiersOf = (closing: Closing): readonly ResultModifier[] => {
+  switch (closing.closed) {
+    case 'no':
+      return [];
+    case 'yes':
+      return [...(closing.orders.length === 0 ? [] : [{ type: 'ORDER_MODIFIER', orders: closing.orders } satisfies ResultModifier]), ...limitModifiers(closing.limit)];
+  }
+};
+
+/** GROUP BY's expressions, and its grouping sets as positions in them. */
+interface GroupBy {
+  readonly expressions: readonly ParsedExpression[];
+  readonly sets: readonly (readonly number[])[];
+}
+
+/**
+ * A grouping is one grouping set of all its keys. With no keys, that set is empty: `GROUP BY ()`, one group whatever
+ * the select list holds. Leaving GROUP BY out instead would make the SELECT an aggregate only while its select list
+ * holds one, and a projection fused into it later can drop them all.
+ */
+const groupByOf = (grouping: Grouping): GroupBy => {
+  switch (grouping.grouped) {
+    case 'no':
+      return { expressions: [], sets: [] };
+    case 'yes':
+      return { expressions: grouping.keys, sets: [grouping.keys.reduce<readonly number[]>((positions) => [...positions, positions.length], [])] };
+  }
+};
+
+const selectNodeOf = (block: Block, entries: readonly Entry<CommonTableExpressionInfo>[]): SelectNode => {
+  const groupBy = groupByOf(block.grouping);
+  return {
+    type: 'SELECT_NODE',
+    modifiers: modifiersOf(block.closing),
+    cte_map: { map: entries },
+    select_list: [aliased(block.items.first.expression, block.items.first.name), ...block.items.rest.map((item) => aliased(item.expression, item.name))],
+    from_table: block.from,
+    where_clause: conjunctionOfAll(block.where),
+    group_expressions: groupBy.expressions,
+    group_sets: groupBy.sets,
+    aggregate_handling: 'STANDARD_HANDLING',
+    having: conjunctionOfAll(block.having),
+    qualify: { present: 'no' },
+  };
+};
+
+const namesOf = (block: Block): NonEmpty<string> => ({ first: block.items.first.name, rest: block.items.rest.map((item) => item.name) });
+
+/** A block read by the next one as a subquery in FROM: the next block starts over its output columns. */
+const wrapped = (block: Block): Block => readThrough({ type: 'SUBQUERY', alias: ROW, subquery: { node: selectNodeOf(block, []), named_param_map: [] }, column_name_alias: [] }, namesOf(block));
+
+/** A block an operator may add a clause to: wrapped when ORDER BY or LIMIT closed it. */
+const open = (block: Block): Block => {
+  switch (block.closing.closed) {
+    case 'no':
+      return block;
+    case 'yes':
+      return wrapped(block);
+  }
+};
+
+/** A block a grouping may add GROUP BY to: wrapped when it is closed or already grouped. */
+const ungrouped = (block: Block): Block => {
+  const opened = open(block);
+  switch (opened.grouping.grouped) {
+    case 'no':
+      return opened;
+    case 'yes':
+      return wrapped(opened);
+  }
+};
+
+const nonEmpty = <T>(items: readonly T[], at: RelationName): Result<NonEmpty<T>, LowerIssue> => {
+  const gathered = gather(items);
+  switch (gathered.gathered) {
+    case 'none':
+      return failed({ issue: 'empty-output', at });
+    case 'some':
+      return ok(gathered.items);
+  }
+};
+
+/** What an operator wrote over a block, and its written expressions, which decide whether it may fuse there. */
+interface Attempt<T> {
+  readonly value: T;
+  readonly written: readonly Written[];
+}
+
+/** What an operator wrote, and the block it wrote it over. */
+interface Placed<T> {
+  readonly block: Block;
+  readonly value: T;
+}
+
+/** An operator's expressions over a block, where they fuse into it; over the block wrapped, where they would not. */
+const writtenOver = <T>(block: Block, write: (over: Block) => Result<Attempt<T>, LowerIssue>, fuses: (attempt: Attempt<T>) => boolean): Result<Placed<T>, LowerIssue> =>
+  andThen(write(block), (attempt) =>
+    fuses(attempt) ? ok({ block, value: attempt.value }) : map(write(wrapped(block)), (again): Placed<T> => ({ block: wrapped(block), value: again.value })),
+  );
+
+/** Whether expressions written for an operator that keeps the SELECT list read none of its computed items. */
+const readsNone = <T>(attempt: Attempt<T>): boolean => attempt.written.every((each) => each.reads.length === 0);
+
+/** Whether expressions written for an operator that replaces the SELECT list read each computed item at most once. */
+const readsOnce = <T>(attempt: Attempt<T>): boolean => {
+  const reads = attempt.written.flatMap((each) => each.reads);
+  return new Set(reads).size === reads.length;
+};
+
+const filtered = (input: Block, predicate: Atom, lowering: Lowering): Result<Block, LowerIssue> =>
+  map(
+    writtenOver(open(input), (over) => map(atomWritten(predicate, rowsResolve(over), lowering), (written) => ({ value: written.expression, written: [written] })), readsNone),
+    ({ block, value }): Block => {
+      switch (block.grouping.grouped) {
+        case 'no':
+          return { ...block, where: [...block.where, value] };
+        case 'yes':
+          return { ...block, having: [...block.having, value] };
+      }
+    },
+  );
+
+const itemWritten = (named: NamedAtom, resolve: Resolve, lowering: Lowering): Result<Written, LowerIssue> => atomWritten(named.value, resolve, lowering);
+
+const itemsAttempt = (items: readonly NamedAtom[], resolve: Resolve, lowering: Lowering): Result<Attempt<readonly Item[]>, LowerIssue> =>
+  map(
+    all(items.map((named) => map(itemWritten(named, resolve, lowering), (written) => ({ item: { name: named.name, expression: written.expression, shape: written.shape } satisfies Item, written })))),
+    (made) => ({ value: made.map((each) => each.item), written: made.map((each) => each.written) }),
+  );
+
+const projected = (input: Block, items: readonly NamedAtom[], at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
+  andThen(writtenOver(open(input), (over) => itemsAttempt(items, rowsResolve(over), lowering), readsOnce), ({ block, value }) =>
+    map(nonEmpty(value, at), (outputs): Block => ({ ...block, items: outputs })),
+  );
+
+const keyWritten = (named: NamedAtom, resolve: Resolve, lowering: Lowering): Result<WrittenKey, LowerIssue> => map(atomWritten(named.value, resolve, lowering), (written) => ({ name: named.name, written }));
+
+/** A grouping written over a block: its keys over the block's rows, its items over those keys and the block's rows. */
+interface Grouped {
+  readonly keys: readonly WrittenKey[];
+  readonly items: readonly Item[];
+}
+
+const groupAttempt = (over: Block, keys: readonly NamedAtom[], items: readonly NamedAtom[], lowering: Lowering): Result<Attempt<Grouped>, LowerIssue> =>
+  andThen(all(keys.map((key) => keyWritten(key, rowsResolve(over), lowering))), (written) =>
+    map(itemsAttempt(items, groupResolve(over, written), lowering), (outputs) => ({
+      value: { keys: written, items: outputs.value },
+      written: [...written.map((key) => key.written), ...outputs.written],
+    })),
+  );
+
+/** Whether DuckDB groups by a key as written: it refuses a parameter in GROUP BY. */
+const groupable = (key: WrittenKey): boolean => {
+  switch (key.written.shape) {
+    case 'parameter':
+      return false;
+    case 'column':
+    case 'bound':
+    case 'computed':
+      return true;
+  }
+};
+
+const grouped = (input: Block, keys: readonly NamedAtom[], items: readonly NamedAtom[], at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
+  andThen(
+    writtenOver(ungrouped(input), (over) => groupAttempt(over, keys, items, lowering), (attempt) => readsOnce(attempt) && attempt.value.keys.every(groupable)),
+    ({ block, value }) => map(nonEmpty(value.items, at), (outputs): Block => ({ ...block, grouping: { grouped: 'yes', keys: value.keys.map((key) => key.written.expression) }, items: outputs })),
+  );
+
+const DIRECTIONS = { ASC: 'ASCENDING', DESC: 'DESCENDING' } as const;
+
+/** An order's key: a column named by its alias, which copies nothing; anything else written over the block. */
+const orderKeyWritten = (block: Block, key: OrderAtom, lowering: Lowering): Result<Written, LowerIssue> => {
+  const atom = key.value;
+  switch (atom.atom) {
+    case 'column':
+      return map(itemNamed(block, atom.name), (item): Written => ({ expression: aliasOf(item.name), shape: 'column', reads: [] }));
+    case 'key':
+    case 'param':
+    case 'expression':
+      return atomWritten(atom, rowsResolve(block), lowering);
+  }
+};
+
+const ordersAttempt = (block: Block, keys: readonly OrderAtom[], lowering: Lowering): Result<Attempt<readonly OrderByNode[]>, LowerIssue> =>
+  map(
+    all(keys.map((key) => map(orderKeyWritten(block, key, lowering), (written) => ({ order: { type: DIRECTIONS[key.direction], null_order: key.nulls, expression: written.expression } satisfies OrderByNode, written })))),
+    (made) => ({ value: made.map((each) => each.order), written: made.map((each) => each.written) }),
+  );
+
+const limitOf = (count: Limit, lowering: Lowering): Result<Nullable<ParsedExpression>, LowerIssue> => {
+  switch (count.limit) {
+    case 'none':
+      return ok({ present: 'no' });
+    case 'first':
+      return map(parameterOf(count.count, lowering), (value): Nullable<ParsedExpression> => ({ present: 'yes', value }));
+  }
+};
+
+/** ORDER BY and LIMIT, which close a block. */
+const closedBy = (input: Block, keys: readonly OrderAtom[], count: Limit, lowering: Lowering): Result<Block, LowerIssue> =>
+  andThen(writtenOver(open(input), (over) => ordersAttempt(over, keys, lowering), readsNone), ({ block, value }) =>
+    map(limitOf(count, lowering), (limit): Block => ({ ...block, closing: { closed: 'yes', orders: value, limit } })),
+  );
 
 /** The raw sources' placeholder names, each the name of the binding that reads it. */
 const rawName = (binding: RelationName): string => `${binding}_raw`;
@@ -250,80 +616,116 @@ const originTable = (origin: Origin, binding: RelationName): TableRef => {
   }
 };
 
-const orderByNode = (key: OrderAtom, lowering: Lowering): Result<OrderByNode, LowerIssue> =>
-  map(atomExpression(key.value, lowering), (expression) => ({ type: key.direction === 'ASC' ? 'ASCENDING' : 'DESCENDING', null_order: key.nulls, expression }));
+/** A relation lowered: a block the one relation reading it fuses into, or a WITH entry the relations reading it read by name. */
+type Form =
+  | { readonly form: 'block'; readonly block: Block }
+  | { readonly form: 'shared'; readonly name: RelationName; readonly block: Block; readonly materialized: CTEMaterialize };
 
-const limitModifiers = (count: Limit, lowering: Lowering): Result<readonly ResultModifier[], LowerIssue> => {
-  switch (count.limit) {
-    case 'none':
-      return ok([]);
-    case 'first':
-      return map(parameterOf(count.count, lowering), (limit): readonly ResultModifier[] => [{ type: 'LIMIT_MODIFIER', limit: { present: 'yes', value: limit }, offset: { present: 'no' }, limit_type: 'ROW_COUNT' }]);
+/** The block a relation reading a lowered relation starts from. */
+const blockToRead = (form: Form): Block => {
+  switch (form.form) {
+    case 'block':
+      return form.block;
+    case 'shared':
+      return readThrough(tableNamed([form.name]), namesOf(form.block));
   }
 };
 
-/** ORDER BY its keys, then LIMIT if it has one: the modifiers that close a SELECT. */
-const orderModifiers = (keys: readonly OrderAtom[], count: Limit, lowering: Lowering): Result<readonly ResultModifier[], LowerIssue> =>
-  andThen(all(keys.map((key) => orderByNode(key, lowering))), (orders) => map(limitModifiers(count, lowering), (limits): readonly ResultModifier[] => [{ type: 'ORDER_MODIFIER', orders }, ...limits]));
+type Forms = ReadonlyMap<RelationName, Result<Form, LowerIssue>>;
 
-/** The parts of a SELECT that vary; the rest are DuckDB's defaults. */
-interface Parts {
-  readonly selectList: SelectNode['select_list'];
-  readonly from: TableRef;
-  readonly where: SelectNode['where_clause'];
-  readonly groups: readonly ParsedExpression[];
-  readonly modifiers: readonly ResultModifier[];
-}
+const inputOf = (forms: Forms, name: RelationName): Result<Block, LowerIssue> => {
+  const seen = seenIn(forms, name);
+  switch (seen.seen) {
+    case 'no':
+      return failed({ issue: 'unbound-relation', name });
+    case 'yes':
+      return map(seen.binding, blockToRead);
+  }
+};
 
-const selectNode = (parts: Parts, cteMap: readonly Entry<CommonTableExpressionInfo>[]): SelectNode => ({
-  type: 'SELECT_NODE',
-  modifiers: parts.modifiers,
-  cte_map: { map: cteMap },
-  select_list: parts.selectList,
-  from_table: parts.from,
-  where_clause: parts.where,
-  group_expressions: parts.groups,
-  group_sets: parts.groups.length === 0 ? [] : [parts.groups.reduce<readonly number[]>((indices) => [...indices, indices.length], [])],
-  aggregate_handling: 'STANDARD_HANDLING',
-  having: { present: 'no' },
-  qualify: { present: 'no' },
-});
-
-const plain = (selectList: SelectNode['select_list'], from: TableRef): Parts => ({ selectList, from, where: { present: 'no' }, groups: [], modifiers: [] });
-
-/** One relation binding, as the SELECT that computes it from the binding it reads. */
-const relationParts = (binding: RelationBinding, lowering: Lowering): Result<Parts, LowerIssue> => {
+const blockOf = (binding: RelationBinding, forms: Forms, lowering: Lowering): Result<Block, LowerIssue> => {
   const operation = binding.operation;
   switch (operation.op) {
     case 'source':
-      return map(selectListOf(passedThrough(binding), binding.name), (selectList) => plain(selectList, originTable(operation.source.origin, binding.name)));
+      return map(nonEmpty(binding.columns.map((column) => column.name), binding.name), (names) => readThrough(originTable(operation.source.origin, binding.name), names));
     case 'where':
-      return andThen(selectListOf(passedThrough(binding), binding.name), (selectList) =>
-        map(atomExpression(operation.predicate, lowering), (predicate): Parts => ({ ...plain(selectList, tableNamed([operation.from])), where: { present: 'yes', value: predicate } })),
-      );
+      return andThen(inputOf(forms, operation.from), (input) => filtered(input, operation.predicate, lowering));
     case 'select':
-      return map(selectListOf(namedItems(operation.items, lowering), binding.name), (selectList) => plain(selectList, tableNamed([operation.from])));
+      return andThen(inputOf(forms, operation.from), (input) => projected(input, operation.items, binding.name, lowering));
     case 'group':
-      return andThen(selectListOf(namedItems(operation.items, lowering), binding.name), (selectList) =>
-        map(all(operation.keys.map((key) => atomExpression(key.value, lowering))), (groups): Parts => ({ ...plain(selectList, tableNamed([operation.from])), groups })),
-      );
+      return andThen(inputOf(forms, operation.from), (input) => grouped(input, operation.keys, operation.items, binding.name, lowering));
     case 'first-rows':
-      return andThen(selectListOf(passedThrough(binding), binding.name), (selectList) =>
-        map(orderModifiers(itemsOf(operation.keys), operation.count, lowering), (modifiers): Parts => ({ ...plain(selectList, tableNamed([operation.from])), modifiers })),
-      );
+      return andThen(inputOf(forms, operation.from), (input) => closedBy(input, itemsOf(operation.keys), operation.count, lowering));
   }
 };
 
-const cteEntry = (binding: RelationBinding, lowering: Lowering): Result<Entry<CommonTableExpressionInfo>, LowerIssue> =>
-  map(relationParts(binding, lowering), (parts) => ({
-    key: binding.name,
-    value: { aliases: [], materialized: 'CTE_MATERIALIZE_DEFAULT', key_targets: [], payload_aggregates: [], query_node: selectNode(parts, []) },
-  }));
+/**
+ * A shared relation is MATERIALIZED when its rows are not determined, which includes every relation that computes
+ * something volatile: DuckDB 2.0 may inline any other WITH entry (`cte_inlining.cpp`), and inlined, it would be
+ * evaluated again for each read.
+ */
+const materializedOf = (binding: RelationBinding): CTEMaterialize => {
+  switch (binding.determinism) {
+    case 'nondeterministic':
+      return 'CTE_MATERIALIZE_ALWAYS';
+    case 'deterministic':
+      return 'CTE_MATERIALIZE_DEFAULT';
+  }
+};
+
+/** A relation read more than once is shared; any other fuses into the one relation that reads it. */
+const formOf = (binding: RelationBinding, block: Block): Form => (binding.uses > 1 ? { form: 'shared', name: binding.name, block, materialized: materializedOf(binding) } : { form: 'block', block });
+
+/** Every relation's form, made once, in one pass over the relations in order: each reads only earlier ones. */
+const formsOf = (program: Program, lowering: Lowering): Forms => {
+  const forms = new Map<RelationName, Result<Form, LowerIssue>>();
+  for (const binding of program.relations) {
+    forms.set(binding.name, map(blockOf(binding, forms, lowering), (block) => formOf(binding, block)));
+  }
+  return forms;
+};
+
+const entryOf = (form: Form): readonly Entry<CommonTableExpressionInfo>[] => {
+  switch (form.form) {
+    case 'block':
+      return [];
+    case 'shared':
+      return [{ key: form.name, value: { aliases: [], materialized: form.materialized, key_targets: [], payload_aggregates: [], query_node: selectNodeOf(form.block, []) } }];
+  }
+};
+
+/** The WITH entries: every shared relation, in the program's order. */
+const entriesOf = (program: Program, forms: Forms): Result<readonly Entry<CommonTableExpressionInfo>[], LowerIssue> =>
+  map(
+    all(
+      program.relations.map((binding) => {
+        const seen = seenIn(forms, binding.name);
+        switch (seen.seen) {
+          case 'no':
+            return failed({ issue: 'unbound-relation', name: binding.name });
+          case 'yes':
+            return map(seen.binding, entryOf);
+        }
+      }),
+    ),
+    (entries) => entries.flat(),
+  );
+
+/** The statement's own SELECT: the relation it returns, ordered and limited where the body says so. */
+const bodyBlock = (program: Program, forms: Forms, lowering: Lowering): Result<Block, LowerIssue> => {
+  const body = program.body;
+  switch (body.body) {
+    case 'rows':
+      return inputOf(forms, body.relation);
+    case 'ordered':
+      return andThen(inputOf(forms, body.relation), (input) => closedBy(input, itemsOf(body.keys), body.count, lowering));
+  }
+};
 
 /** Every parameter a program reads, in the order its bindings read them. */
 const paramsIn = (program: Program): readonly AnyParam[] => {
   const atoms = [...program.expressions.flatMap((binding) => atomsOfOperation(binding.operation)), ...program.relations.flatMap((binding) => atomsOfRelation(binding.operation)), ...atomsOfBody(program.body)];
-  const limits = [...program.relations.flatMap((binding) => limitOfRelation(binding)), ...limitOfBody(program)];
+  const limits = [...program.relations.flatMap(limitOfRelation), ...limitOfBody(program)];
   return [...atoms.flatMap(paramIn), ...limits.flatMap(paramOfLimit)];
 };
 
@@ -405,49 +807,15 @@ const rawSourcesOf = (program: Program): ReadonlyMap<string, UnverifiedSql> =>
     }),
   );
 
-const groupKeysOf = (binding: RelationBinding): readonly (readonly [Group, readonly NamedAtom[]])[] => {
-  const operation = binding.operation;
-  switch (operation.op) {
-    case 'group':
-      return [[operation.group, operation.keys]];
-    case 'source':
-    case 'where':
-    case 'select':
-    case 'first-rows':
-      return [];
-  }
-};
-
-/** The statement's own SELECT: the last relation's columns, in its order, and only its first rows if it says so. */
-const bodyParts = (program: Program, result: RelationBinding, lowering: Lowering): Result<Parts, LowerIssue> => {
-  const body = program.body;
-  const read = selectListOf(passedThrough(result), result.name);
-  switch (body.body) {
-    case 'rows':
-      return map(read, (selectList) => plain(selectList, tableNamed([body.relation])));
-    case 'ordered':
-      return andThen(read, (selectList) => map(orderModifiers(itemsOf(body.keys), body.count, lowering), (modifiers): Parts => ({ ...plain(selectList, tableNamed([body.relation])), modifiers })));
-  }
-};
-
-/** A verified program, as DuckDB's tree: every relation binding a WITH entry, and the body reading the last. */
+/** A verified program, as DuckDB's tree: shared relations as WITH entries, everything else fused into as few SELECTs as it can be. */
 export const lower = (program: Program): Result<Lowered, LowerIssue> => {
-  const lowering: Lowering = {
-    expressions: new Map(program.expressions.map((binding) => [binding.name, binding])),
-    keys: new Map(program.relations.flatMap(groupKeysOf)),
-    identifiers: identifiersOf(program),
-  };
-  const results = gather(program.relations.filter((binding) => binding.name === program.body.relation));
-  switch (results.gathered) {
-    case 'none':
-      return failed({ issue: 'unbound-relation', name: program.body.relation });
-    case 'some':
-      return andThen(all(program.relations.map((binding) => cteEntry(binding, lowering))), (entries) =>
-        map(bodyParts(program, results.items.first, lowering), (parts) => ({
-          statement: { node: selectNode(parts, entries), named_param_map: [] },
-          params: new Map([...lowering.identifiers].map(([param, identifier]) => [identifier, param])),
-          raw: rawSourcesOf(program),
-        })),
-      );
-  }
+  const lowering: Lowering = { expressions: new Map(program.expressions.map((binding) => [binding.name, binding])), identifiers: identifiersOf(program) };
+  const forms = formsOf(program, lowering);
+  return andThen(entriesOf(program, forms), (entries) =>
+    map(bodyBlock(program, forms, lowering), (block) => ({
+      statement: { node: selectNodeOf(block, entries), named_param_map: [] },
+      params: new Map([...lowering.identifiers].map(([param, identifier]) => [identifier, param])),
+      raw: rawSourcesOf(program),
+    })),
+  );
 };
