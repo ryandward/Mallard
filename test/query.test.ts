@@ -88,7 +88,6 @@ describe('a query', () => {
       north,
       where(observations, (c) => gt(c('x'), double(2))),
       (rows) => select(rows, (c) => ({ id: c('id'), quarter: divide(c('x'), double(4)) })),
-      'materialized',
     );
     const outcome = await withObservations((connection) => outcomeOf(connection, query, (result) => ({ id: result.column('id'), quarter: result.column('quarter') })));
     expect([sqlOf(query), outcome]).toEqual([
@@ -110,9 +109,7 @@ describe('a query', () => {
           shared,
           select(where(observations, (c) => isNotNull(c('region'))), (c) => ({ id: c('id') })),
           () => orderBy(select(all, (c) => ({ id: c('id') })), (c) => ({ first: ascending(c('id'), 'nulls-last'), rest: [] })),
-          'auto',
         ),
-      'auto',
     );
     const outcome = await withObservations((connection) => outcomeOf(connection, query, (result) => ({ id: result.column('id') })));
     expect(outcome).toEqual({ ran: 'ok', rows: 5, columns: { id: { result: 'ok', value: [1, 2, 3, 4, 2147483647] } } });
@@ -128,10 +125,9 @@ describe('a query', () => {
         escaped.resolve(all);
         return select(all, (c) => ({ id: c('id') }));
       },
-      'auto',
     );
     const leaked = await escaped.promise;
-    const second = letCte(shared, select(observations, (c) => ({ id: c('id') })), () => select(leaked, (c) => ({ id: c('id') })), 'auto');
+    const second = letCte(shared, select(observations, (c) => ({ id: c('id') })), () => select(leaked, (c) => ({ id: c('id') })));
     // The handle leaks only through a JavaScript promise, past the types: `select(leaked, ...)` reads a frame whose
     // definition reads nothing from outside itself, so it is that definition, wherever it is read.
     expect([sqlOf(first), sqlOf(second)]).toEqual([

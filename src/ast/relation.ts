@@ -24,9 +24,6 @@ import type { ScalarExpr } from './ops.ts';
 /** Whether a relation's rows are in no order, in an order, or the first rows of an order. */
 export type Order = 'unordered' | 'ordered' | 'limited';
 
-/** Whether DuckDB is told to compute a CTE once and hold it, to inline it, or to choose. `auto` writes no hint. */
-export type Materialization = 'auto' | 'materialized' | 'not-materialized';
-
 /** A name in the catalog: its parts, from the outermost (catalog or schema) to the table. */
 export type QualifiedName = NonEmpty<string>;
 
@@ -79,14 +76,13 @@ export interface OrderNode {
 }
 
 /**
- * A CTE a plan is written inside of: its binder, what it binds, and its materialization. Each `letCte` call
- * makes its own frame, and a reference to the CTE holds that frame, not the binder: a binder used for two
- * CTEs names two frames, and a reference reads the CTE its own call made.
+ * A CTE a plan is written inside of: its binder, and what it binds. Each `letCte` call makes its own frame, and a
+ * reference to the CTE holds that frame, not the binder: a binder used for two CTEs names two frames, and a
+ * reference reads the CTE its own call made.
  */
 export interface LetFrame {
   readonly binder: symbol;
   readonly definition: RelNode;
-  readonly materialization: Materialization;
 }
 
 export type Limit = { readonly limit: 'none' } | { readonly limit: 'first'; readonly count: Param<'BIGINT'> };
@@ -364,16 +360,19 @@ const WRAP_IN_LET: { readonly [K in Order]: (plan: PlanOf[K], frame: LetFrame) =
  * Binds `definition` to `binder` for `body`, as a CTE. The binder is a symbol the caller makes
  * (`const means = Symbol('means')`), so its type is unique: a reference to it outside `body` leaves it free,
  * and a query with a free binder does not compile. The reference `body` gets holds this call's own frame, so
- * a nested `letCte` under the same binder does not capture it, and a reference carried out of `body` (which
- * the types can't see when the binder is reused) is free wherever it is read, and refused by `compile`.
+ * a nested `letCte` under the same binder does not capture it; a reference carried out of `body` (which the
+ * types can't see when the binder is reused) reads the relation its frame defines, wherever it is read.
+ *
+ * The CTE carries no materialization hint. Whether it is a WITH entry, and whether that is MATERIALIZED, is the
+ * compiler's to decide: a relation read twice whose rows are not determined must be computed once, and one read
+ * once is fused into the SELECT that reads it.
  */
 export const letCte = <B extends symbol, S extends Schema, FD extends symbol, ED extends Effect, R extends Schema, FB extends symbol, O extends Order, EB extends Effect>(
   binder: B,
   definition: Readable<S, FD, ED>,
   body: (reference: Relation<S, B>) => Query<R, FB, O, EB>,
-  materialization: Materialization,
 ): Query<R, FD | Exclude<FB, B>, O, ED | EB> => {
-  const frame: LetFrame = { binder, definition: nodeOf(definition), materialization };
+  const frame: LetFrame = { binder, definition: nodeOf(definition) };
   const result = body(new Relation({ rel: 'cte', frame }, definition.output));
   return new Query<R, FD | Exclude<FB, B>, O, ED | EB>(WRAP_IN_LET[result.order](result.plan, frame), result.output, result.order, [...effectsOf(definition), ...result.effects]);
 };

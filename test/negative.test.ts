@@ -90,7 +90,6 @@ export const query = limit(
     means,
     groupBy(where(t, (c) => isNotNull(c('name'))), (c) => ({ name: c('name') }), (g) => ({ name: g.key('name'), n: g.count(), mean: g.avg(g.rows('x')) })),
     (rows) => orderBy(rows, (c) => ({ first: ascending(c('n'), 'nulls-last'), rest: [] })),
-    'auto',
   ),
   10n,
 );
@@ -101,8 +100,8 @@ export const means_: Result<readonly (number | Null)[], ColumnIssue> | 'other' =
     'cte-nesting',
     `const outer = Symbol('outer');
 const inner = Symbol('inner');
-export const nested = compile(letCte(outer, t, (o) => letCte(inner, select(o, (c) => ({ id: c('id') })), (i) => select(i, (c) => ({ id: c('id') })), 'auto'), 'auto'));
-export const crossing = compile(letCte(outer, t, (o) => letCte(inner, t, () => select(o, (c) => ({ id: c('id') })), 'auto'), 'auto'));`,
+export const nested = compile(letCte(outer, t, (o) => letCte(inner, select(o, (c) => ({ id: c('id') })), (i) => select(i, (c) => ({ id: c('id') })))));
+export const crossing = compile(letCte(outer, t, (o) => letCte(inner, t, () => select(o, (c) => ({ id: c('id') })))));`,
   ),
   snippet(
     'keys-reading-the-row',

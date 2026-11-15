@@ -191,19 +191,20 @@ runtime value agrees with it, so instantiations are not interchangeable.
   Inside, `O` is rigid, so an expression owned by another scope does not type-check.
 - **Groups.** A grouping's projection is a callback generic in the group, `<G>(g) => …`; its keys and
   aggregates are owned by `G`, so a key cannot move to another grouping or into a row projection.
-- **CTEs.** `letCte(binder, definition, body, materialization)` binds a symbol the caller creates
+- **CTEs.** `letCte(binder, definition, body)` binds a symbol the caller creates
   (`const means = Symbol('means')`), whose type is unique. The body receives a relation whose `Free` is that
   symbol; `letCte` removes it from the body's free set. `compile` accepts only a query with no free binders,
-  so a CTE reference used outside its body does not type-check. Materialization is `auto` (no hint),
-  `materialized` or `not-materialized`.
+  so a CTE reference used outside its body does not type-check. A CTE carries no materialization hint:
+  whether it is a WITH entry, and whether that is MATERIALIZED, is the compiler's to decide (6.2), since a
+  relation read twice whose rows are not determined must be computed once.
 - **CTE identity.** A reference holds the frame its own `letCte` call made, not the symbol. A nested `letCte`
   that reuses the symbol therefore does not capture an outer reference, and a reference carried out of its
-  body (which the types cannot see when the symbol is reused) is free wherever it is read.
-- **Validation pass.** TypeScript's checks can be evaded by code that widens a type or by plain JavaScript, so
-  the compiler checks every owner token against the scope it reaches and every CTE reference against the
-  frames around it. It refuses, each as a named issue: a column of another row scope, a group key or
-  aggregate of another grouping, a row column in a grouped projection outside an aggregate, an aggregate
-  outside a grouping, two output names DuckDB would read as one, and a CTE reference outside its body.
+  body (which the types cannot see when the symbol is reused) reads the relation its frame defines.
+- **Verification.** TypeScript's checks can be evaded by code that widens a type or by plain JavaScript, so
+  the verifier checks every program reification makes (6.1). It refuses, each as a named issue: a column of
+  another row scope, or one the input does not have; a group key or aggregate of another grouping; a row column
+  in a grouped projection outside an aggregate; an output with no columns; and two output names DuckDB would
+  read as one.
 
 ### 4.2 Ordering
 
@@ -248,8 +249,7 @@ WHERE "t"."region" IS NOT NULL GROUP BY "t"."region" ORDER BY "n" DESC NULLS LAS
 It returns the SQL, the value of each `$n` in it, n-th, the result contract (the output columns) and the
 effects; or which part of the pipeline refused the query, with its issues. The statement's own SELECT closes
 with the query's order and limit, so its order is the result's order. A `letCte` frame is the relation it
-defines, bound once, and sharing decides whether it is a WITH entry and whether it is MATERIALIZED (6.2): its
-materialization hint is not read.
+defines, bound once, and sharing decides whether it is a WITH entry and whether it is MATERIALIZED (6.2).
 
 ### 6.1 The IR
 

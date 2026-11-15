@@ -123,10 +123,9 @@ describe('reification', () => {
         escaped.resolve(all);
         return select(all, (c) => ({ id: c('id') }));
       },
-      'auto',
     );
     const leaked = await escaped.promise;
-    const query = letCte(shared, select(observations, (c) => ({ id: c('region') })), () => select(leaked, (c) => ({ id: c('id') })), 'auto');
+    const query = letCte(shared, select(observations, (c) => ({ id: c('region') })), () => select(leaked, (c) => ({ id: c('id') })));
     expect(factsOf(reify(query)).relations).toEqual([
       SOURCE,
       { name: 'r2', op: 'select', uses: 1, purity: 'pure', determinism: 'deterministic', effects: [], columns: ['id'] },

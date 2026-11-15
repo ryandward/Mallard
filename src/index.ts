@@ -35,7 +35,7 @@ export type { Bits, Decimal, Interval, ParseIssue, ScalarValues, Time, TimeNs, T
 export type { Instant, TimeUnit, TimeZone } from './types/raw.ts';
 
 export type { Expr, Holder, Output, Owner, Schema } from './ast/expr.ts';
-export type { Columns, GroupContext, Materialization, Nulls, Order, OrderKey, Origin, QualifiedName, Query, Relation } from './ast/relation.ts';
+export type { Columns, GroupContext, Nulls, Order, OrderKey, Origin, QualifiedName, Query, Relation } from './ast/relation.ts';
 export { ascending, descending, groupBy, letCte, limit, orderBy, select, table, unordered, where } from './ast/relation.ts';
 export {
   add,
