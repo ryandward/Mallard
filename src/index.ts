@@ -66,7 +66,6 @@ export {
   type ScalarExpr,
 } from './ast/ops.ts';
 export type { BindIssue } from './emit/param.ts';
-export { render, type Rendered } from './emit/doc.ts';
 
 export { compile, type CompileIssue, type Compiled } from './ir/compile.ts';
 

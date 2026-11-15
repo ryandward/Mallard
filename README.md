@@ -60,19 +60,17 @@ A query is a DAG of immutable nodes, shared by identity. It is reified into A-no
 relation and per expression that is not an atom, each with its use count, purity, determinism, effects and
 type. A verifier checks the laws the types state, and each binding's claims, after every step. Passes rewrite
 the IR (dead bindings, common subexpressions, inlining, block fusion, sharing), and the result is lowered into
-DuckDB's own parse tree and printed. `compile` runs that pipeline. The old lowering, which binds every operator
-in a WITH entry of its own, stays for now as the reference the pipeline is tested against, on random queries
-over random tables.
+DuckDB's own parse tree and printed. `compile` runs that pipeline. Its reference, on random queries over random
+tables, is an evaluator of the query itself over rows held in memory, in the tests, apart from all of it.
 
 ## Status
 
 - Done: the generators and their drift tests; the IR, reification and the verifier; the printer; the lowering,
   which fuses operators into as few SELECTs as SQL allows, computes an expression read twice once, and writes
   text linear in the query however deep its sharing goes; and `compile` and `run` on that pipeline, which return
-  the same rows as the old lowering on 1,000 random queries.
-- Next: the old lowering retired, with an evaluator of queries over rows as the tests' reference; reification
-  linear in width; the normal-form check; then the front-end laws, a generator for a database's catalog, and
-  windows and joins from the generated tables.
+  the rows an evaluator of the query computes, on 1,000 random queries.
+- Next: reification linear in width; the normal-form check; then the front-end laws, a generator for a
+  database's catalog, and windows and joins from the generated tables.
 
 ## Working on it
 

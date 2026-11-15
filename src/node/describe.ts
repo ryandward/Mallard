@@ -7,15 +7,13 @@
  * column may be NULL.
  */
 import type { DuckDBConnection } from '@duckdb/node-api';
-import { originDoc } from '../anf/compile.ts';
 import type { Holder, Output, Schema } from '../ast/expr.ts';
 import { sourced, type Origin, type Relation } from '../ast/relation.ts';
-import { concat, render, text } from '../emit/doc.ts';
 import { identifier } from '../emit/quote.ts';
 import type { Nullability } from '../types/axes.ts';
 import type { AnyColumnType } from '../types/column.ts';
 import { typeKey, type DuckType } from '../types/duck_type.ts';
-import { failed, gather, ok, type Result } from '../types/result.ts';
+import { failed, gather, itemsOf, ok, type Result } from '../types/result.ts';
 import { CatalogException, IoException } from './exceptions.generated.ts';
 import { readType, type TypeReadIssue } from './types.ts';
 import { execute } from './run.ts';
@@ -41,8 +39,21 @@ export type DescribeIssue =
 /** The row type DuckDB reports for the source, read as a DuckType, or why it could not be. */
 type RowType = { readonly row: 'read'; readonly type: Result<DuckType, TypeReadIssue> } | { readonly row: 'unreadable'; readonly message: string };
 
+/**
+ * Where a source's rows come from, as SQL: a quoted table name, or the caller's SQL in parentheses, closed on a
+ * line of its own, so that a line comment the caller's SQL ends with cannot comment the parenthesis out.
+ */
+const originSql = (origin: Origin): string => {
+  switch (origin.origin) {
+    case 'table':
+      return itemsOf(origin.name).map(identifier).join('.');
+    case 'unverified':
+      return `(${origin.text.sql}\n)`;
+  }
+};
+
 export const describe = async (connection: DuckDBConnection, origin: Origin): Promise<Result<Described, DescribeIssue>> => {
-  const row = await execute(connection, render(concat(text(`SELECT ${identifier('r')} FROM (SELECT * FROM `), originDoc(origin), text(`) AS ${identifier('r')} LIMIT 0`)))).then(
+  const row = await execute(connection, { sql: `SELECT ${identifier('r')} FROM (SELECT * FROM ${originSql(origin)}) AS ${identifier('r')} LIMIT 0`, params: [] }).then(
     (executed): RowType => {
       switch (executed.executed) {
         case 'ok':

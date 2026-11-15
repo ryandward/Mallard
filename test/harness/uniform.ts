@@ -3,23 +3,27 @@
  * table whose every column, and every relation built from it, is a nullable DOUBLE named `a`, `b` or `c`. One
  * schema throughout lets a seeded generator choose any operator at any step and stay typed.
  *
- * The values are small integers and halves, which binary floating point holds exactly, so a sum is the same
- * whatever order the engine adds in. The first rows of an order are ordered by all three columns, so tied
- * rows are equal rows, and which of them are kept cannot change the result.
+ * The values are small integers and halves, and the queries add, subtract, and multiply by 0, 1/2, -1 or 2, but
+ * never multiply two values, so every value they compute stays exact in binary floating point: a sum is the same
+ * whatever order the engine adds in, and the evaluator (`evaluate.ts`) computes the same rows as DuckDB. The first
+ * rows of an order are ordered by all three columns, so tied rows are equal rows, and which of them are kept
+ * cannot change the result.
  */
 import { add, coalesce, double, gt, isNotNull, multiply, subtract, tryCast } from '../../src/ast/ops.ts';
 import { ascending, descending, groupBy, limit, orderBy, select, table, unordered, where, type Columns, type Readable, type RowProjection } from '../../src/ast/relation.ts';
 import type { Effect } from '../../src/types/axes.ts';
 import { column, type ScalarColumnType } from '../../src/types/column.ts';
+import { NULL } from '../../src/types/null.ts';
 import type { ScalarExpr } from '../../src/ast/ops.ts';
+import { rowOf, type Row, type Value } from './evaluate.ts';
 
-type Value = ScalarColumnType<'DOUBLE', 'nullable'>;
+type Double = ScalarColumnType<'DOUBLE', 'nullable'>;
 
 /** A type, not an interface: only a type's literal keys meet a schema's index signature. */
 export type Uniform = {
-  readonly a: Value;
-  readonly b: Value;
-  readonly c: Value;
+  readonly a: Double;
+  readonly b: Double;
+  readonly c: Double;
 };
 
 export const UNIFORM_TABLE = 'main.uniform';
@@ -77,7 +81,7 @@ const valueOf = <O>(c: Columns<Uniform, O>, seed: number): ScalarExpr<'DOUBLE', 
       return subtract(c(nameOf(first)), c(nameOf(second)));
     case 3: {
       const sum = add(c(nameOf(first)), c(nameOf(second)));
-      return multiply(sum, sum);
+      return add(sum, sum);
     }
     case 4: {
       const difference = subtract(c(nameOf(first)), c(nameOf(second)));
@@ -139,7 +143,7 @@ const grouped = (relation: Uniformly, seed: number): Uniformly => {
         (c) => ({ a: c(nameOf(seed)) }),
         (g) => {
           const spread = subtract(g.max(g.rows(nameOf(second))), g.sum(g.rows(nameOf(third))));
-          return { a: g.key('a'), b: spread, c: multiply(spread, spread) };
+          return { a: g.key('a'), b: spread, c: add(spread, spread) };
         },
       );
     default:
@@ -188,36 +192,36 @@ export const uniformQuery = (seed: number): Uniformly => {
 };
 
 /** The uniform table's rows, as SQL: values from a small set of integers, halves and NULLs. */
-export const uniformRows = (seed: number, count: number): string => {
-  const valueText = (pick: number): string => {
-    switch (choose(pick, 8)) {
-      case 0:
-        return 'NULL';
-      case 1:
-        return '-2';
-      case 2:
-        return '-1';
-      case 3:
-        return '0';
-      case 4:
-        return '0.5';
-      case 5:
-        return '1';
-      case 6:
-        return '1.5';
-      default:
-        return '2';
-    }
-  };
-  return Array.from({ length: count }, () => 'row' as const)
-    .reduce<{ readonly rows: readonly string[]; readonly seed: number }>(
-      (built) => {
-        const a = nextSeed(built.seed);
-        const b = nextSeed(a);
-        const c = nextSeed(b);
-        return { rows: [...built.rows, `(${valueText(a)}, ${valueText(b)}, ${valueText(c)})`], seed: c };
-      },
-      { rows: [], seed },
-    )
-    .rows.join(', ');
+/** A value of the uniform table, from a seed: an integer or a half from -2 to 2, or NULL. */
+const tableValueOf = (pick: number): Value => {
+  switch (choose(pick, 8)) {
+    case 0:
+      return NULL;
+    case 1:
+      return -2;
+    case 2:
+      return -1;
+    case 3:
+      return 0;
+    case 4:
+      return 0.5;
+    case 5:
+      return 1;
+    case 6:
+      return 1.5;
+    default:
+      return 2;
+  }
 };
+
+/** The uniform table's rows, the same for the same seed. */
+export const uniformRows = (seed: number, count: number): readonly Row[] =>
+  Array.from({ length: count }, () => 'row' as const).reduce<{ readonly rows: readonly Row[]; readonly seed: number }>(
+    (built) => {
+      const a = nextSeed(built.seed);
+      const b = nextSeed(a);
+      const c = nextSeed(b);
+      return { rows: [...built.rows, rowOf({ a: tableValueOf(a), b: tableValueOf(b), c: tableValueOf(c) })], seed: c };
+    },
+    { rows: [], seed },
+  ).rows;

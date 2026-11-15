@@ -28,9 +28,8 @@ import {
   type DuckDBValue,
 } from '@duckdb/node-api';
 import type { Holder, Output, Schema } from '../ast/expr.ts';
-import type { Rendered } from '../emit/doc.ts';
 import type { Param, ParamKind } from '../emit/param.ts';
-import type { Compiled } from '../ir/compile.ts';
+import type { Compiled, Statement } from '../ir/compile.ts';
 import type { Effect } from '../types/axes.ts';
 import type { AnyColumnType } from '../types/column.ts';
 import { reportedForm, typeKey } from '../types/duck_type.ts';
@@ -68,13 +67,13 @@ export type Executed =
   | { readonly executed: 'ok'; readonly reader: DuckDBResultReader }
   | { readonly executed: 'failed'; readonly effect: Effect; readonly message: string };
 
-/** Runs rendered SQL with the value of each `?`, each passed with its exact type, and reads the whole result. */
-export const execute = (connection: DuckDBConnection, rendered: Rendered): Promise<Executed> =>
+/** Runs SQL with the value of each `$n`, n-th, each passed with its exact type, and reads the whole result. */
+export const execute = (connection: DuckDBConnection, statement: Statement): Promise<Executed> =>
   atBoundary(
     connection.runAndReadAll(
-      rendered.sql,
-      rendered.params.map((bound) => driverValue(bound)),
-      rendered.params.map((bound) => driverType(bound)),
+      statement.sql,
+      statement.params.map((bound) => driverValue(bound)),
+      statement.params.map((bound) => driverType(bound)),
     ),
   ).then(
     (reader): Executed => ({ executed: 'ok', reader }),

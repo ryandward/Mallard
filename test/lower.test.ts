@@ -1,6 +1,6 @@
 /**
  * Block fusion, pinned: the SQL the IR pipeline writes for one query per rule of the block algebra
- * (ARCHITECTURE.md, section 7), each run on DuckDB 2.0 to return what today's lowering returns. Operators fuse
+ * (ARCHITECTURE.md, section 7), each run on DuckDB 2.0 to return the rows the evaluator computes. Operators fuse
  * into one SELECT where the clause order allows. An item the SELECT below computes is substituted where it is read
  * once, and read by name over a subquery where it would be computed twice. A filter on an aggregate is a HAVING
  * conjunct, a grouping without keys is `GROUP BY ()`, an order names its column, and a parameter written twice is
@@ -17,8 +17,10 @@ import { compile } from '../src/ir/compile.ts';
 import { atBoundary } from '../src/node/engine_error.ts';
 import type { Effect } from '../src/types/axes.ts';
 import { column, type ScalarColumnType } from '../src/types/column.ts';
+import { NULL } from '../src/types/null.ts';
 import { andThen, map, ok, type Result } from '../src/types/result.ts';
 import { inOrder, withEngine } from './harness/engine.ts';
+import { rowOf, valuesOf, type Row, type Table } from './harness/evaluate.ts';
 import { compared, type Compared } from './harness/pipelines.ts';
 import { doubling } from './harness/scale.ts';
 
@@ -30,7 +32,17 @@ type Observation = {
 
 const OBSERVATIONS = table<Observation>({ first: 'main', rest: ['observations'] }, { id: column('INTEGER', 'not-null'), region: column('VARCHAR', 'nullable'), x: column('DOUBLE', 'nullable') });
 
-const CREATE = "CREATE TABLE main.observations (id INTEGER NOT NULL, region VARCHAR, x DOUBLE); INSERT INTO main.observations VALUES (1, 'north', 1.5), (2, 'south', -2), (3, NULL, 0.5), (4, 'north', NULL), (5, 'south', 2)";
+const OBSERVATION_ROWS: readonly Row[] = [
+  rowOf({ id: 1, region: 'north', x: 1.5 }),
+  rowOf({ id: 2, region: 'south', x: -2 }),
+  rowOf({ id: 3, region: NULL, x: 0.5 }),
+  rowOf({ id: 4, region: 'north', x: NULL }),
+  rowOf({ id: 5, region: 'south', x: 2 }),
+];
+
+const TABLES: readonly Table[] = [{ name: 'main.observations', rows: OBSERVATION_ROWS }];
+
+const CREATE = `CREATE TABLE main.observations (id INTEGER NOT NULL, region VARCHAR, x DOUBLE); INSERT INTO main.observations VALUES ${valuesOf(OBSERVATION_ROWS)}`;
 
 type AnyQuery = Query<Schema, never, Order, Effect>;
 
@@ -188,20 +200,20 @@ const filteredChain = (depth: number): Result<AnyQuery, unknown> => map(integer(
 
 const filteredLengthOf = (depth: number): Result<number, unknown> => andThen(filteredChain(depth), (query) => map(compile(query), (compiled) => compiled.sql.length));
 
-/** Both pipelines on a query, where it was built. */
+/** A query both ways, where it was built: compiled and run, and evaluated. */
 const bothOf = async (connection: DuckDBConnection, query: Result<AnyQuery, unknown>): Promise<Result<Compared, unknown>> => {
   switch (query.result) {
     case 'failed':
       return query;
     case 'ok':
-      return ok(await compared(connection, query.value));
+      return ok(await compared(connection, query.value, TABLES));
   }
 };
 
 /**
- * The queries run against the reference, which writes a shared expression out at every read: the chain shared by
- * identity only as deep as that text stays small, 4,096 copies of its column; and the integer chain in a filter
- * three deep, the largest id to the eighth power, which INTEGER still holds.
+ * The queries run against the evaluator, which evaluates a shared expression again at every read: the chain shared
+ * by identity only as deep as that stays quick, 4,096 reads of its column for each row; and the integer chain in a
+ * filter three deep, the largest id to the eighth power, which INTEGER still holds.
  */
 const RUNS: readonly Named[] = [
   ...CASES,
@@ -236,7 +248,7 @@ describe('block fusion', () => {
     expect(map(growth, (steps) => ({ even: steps.first === steps.second, perStep: steps.first / 10 }))).toEqual(ok({ even: true, perStep: 112 }));
   });
 
-  it("returns the rows today's lowering returns, for every pinned query and for the chains", async () => {
+  it('returns the rows the evaluator computes, for every pinned query and for the chains', async () => {
     const outcomes = await withEngine(async (connection) => {
       await atBoundary(connection.run(CREATE));
       return inOrder(RUNS, async (each) => ({ name: each.name, both: await bothOf(connection, each.query) }));

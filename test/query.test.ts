@@ -152,6 +152,18 @@ describe('a query', () => {
     expect(outcomes).toEqual([{ ran: 'ok', rows: 4, columns: { id: { result: 'ok', value: [1, 2, 4, 2147483647] }, x: { result: 'ok', value: [1.5, 2.5, 4, 0.5] } } }]);
   });
 
+  it('describes and reads raw SQL that ends with a line comment, which must not comment out the parenthesis that closes it', async () => {
+    const outcomes = await withObservations(async (connection) => {
+      const described = await describeSource(connection, unverified('SELECT id FROM main.observations WHERE id < 3 -- the caller ends with a comment', 'a test of the raw-SQL door'));
+      const query = map(
+        andThen(described, (parsed) => expectColumns(parsed, { id: column('INTEGER', 'nullable') })),
+        (rows) => orderBy(rows, (c) => ({ first: ascending(c('id'), 'nulls-last'), rest: [] })),
+      );
+      return Promise.all(valuesOf(query).map((ordered) => outcomeOf(connection, ordered, (result) => result.column('id'))));
+    });
+    expect(outcomes).toEqual([{ ran: 'ok', rows: 2, columns: { result: 'ok', value: [1, 2] } }]);
+  });
+
   it('returns an overflow as the effect the query declares', async () => {
     const query = select(observations, (c) => ({ doubled: add(c('id'), c('id')) }));
     const outcome = await withObservations((connection) => outcomeOf(connection, query, (result) => result.column('doubled')));

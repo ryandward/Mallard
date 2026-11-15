@@ -23,7 +23,7 @@ export type CompileIssue =
   | { readonly issue: 'unbound-parameter'; readonly identifier: string };
 
 /** SQL text, and the value of each `$n` in it, n-th. */
-interface Statement {
+export interface Statement {
   readonly sql: string;
   readonly params: readonly AnyParam[];
 }

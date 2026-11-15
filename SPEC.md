@@ -222,25 +222,18 @@ cumulative).
 
 ## 5. Emission
 
-This is the reference pipeline's emission (`src/emit/doc.ts`), which `compile` still uses. The IR pipeline
-prints DuckDB's parse tree instead (section 6.2).
+SQL text is written once, by the printer, from DuckDB's own parse tree (6.2).
 
-- SQL is an immutable **document tree**: text leaves, concatenations, joined lists and parameters. Building
-  a query composes documents without copying them, and rendering walks the tree once with `map`, `join` and
-  `flatMap`; nothing copies a growing accumulator.
-- **Parameters**: every value becomes a typed parameter, written `?`. A numbered placeholder (`$1`, `$2`)
-  names a value by its position, and matching values to positions is the library's work: DuckDB 2.0 binds
-  `?` in text order (through CTEs, subqueries, `read_csv(?)` and `LIMIT ?`) and refuses a statement given a
-  value too few or too many. Rendering lists each parameter's value at the point of the walk that writes its
-  `?`, so the text and its values come from one walk and cannot disagree. Each value is passed with its
-  DuckDB type.
-- **Parentheses**: every compound operand is parenthesized, so no expression depends on DuckDB 2.0's operator
-  precedence (`src/parser/peg/grammar/statements/expression.gram`).
-- **Quoting**: every identifier is quoted (`"` doubled), including struct field names and union tags inside
-  type syntax; every string literal is single-quoted (`'` doubled). Types render in DuckDB's own syntax
-  (`STRUCT("a""b" INTEGER)`, `ENUM('x', 'y''z')`, `INTEGER[3]`, `"NULL"`).
-- **Names**: the compiler names every relation it binds (`r0`, `r1`, …) in the order it binds them; user code
-  never chooses a SQL name, so names cannot collide.
+- **Parameters**: every value becomes a typed parameter, written `$n`, numbered by where the text first writes
+  it; DuckDB binds `$n` to the n-th value whatever order its parser reads the text in, and a parameter written
+  twice is one parameter. Each value is passed with its DuckDB type.
+- **Parentheses**: an operand is parenthesized where its form binds more loosely than its place in DuckDB
+  2.0's expression grammar takes (`src/parser/peg/grammar/statements/expression.gram`), and nowhere else.
+- **Quoting**: every identifier is quoted (`"` doubled), function and type names included; every string
+  literal is single-quoted (`'` doubled). `src/emit/type_sql.ts` writes a type in DuckDB's own syntax
+  (`STRUCT("a""b" INTEGER)`, `ENUM('x', 'y''z')`, `INTEGER[3]`), as `DESCRIBE` prints it.
+- **Names**: the compiler names every relation it binds (`r1`, `r2`, …) and every hidden column (after the
+  expression it holds); user code never chooses a SQL name the compiler writes.
 
 ## 6. Compilation to A-normal form
 
@@ -267,8 +260,8 @@ binding, made after everything it reads, with its use count, purity, effects and
 whether its rows are determined. A node read in several places is one object, so it is one binding read that
 many times; a pure expression with the same operation over the same atoms as one already bound is that
 binding. A `letCte` frame is the relation it defines, bound once wherever it is read: that relation reads
-nothing from outside itself, so a handle read outside its `letCte` is a relation like any other, where the
-reference lowering refuses it. A frame no one reads is never bound. The first rows of an order are not
+nothing from outside itself, so a handle read outside its `letCte`, which the types refuse, is a relation like
+any other. A frame no one reads is never bound. The first rows of an order are not
 determined, since nothing yet says its keys are total, and neither is anything that reads them.
 
 `verify(program)` (`src/ir/verify.ts`) checks the IR against the front end's laws and against what each
@@ -373,16 +366,16 @@ elsewhere passes for one. The source carries no schema: a caller describes it an
 | Module | Holds |
 |---|---|
 | `src/types/` | DuckType descriptors and constructors, the generated type catalog, SQL NULL, nullability, float classes, effects, levels, values and their parsers, column types and schemas |
-| `src/emit/` | the document tree and its rendering, quoting, type rendering, parameters |
+| `src/emit/` | DuckDB's SELECT parse tree and its printer, quoting, type rendering, parameters |
 | `src/ast/` | the opaque handles, expression and relation nodes, operators and aggregates, generated operator tables, `letCte` |
-| `src/anf/` | lowering to A-normal form and the scope-validation pass: the reference semantics the IR's lowering is tested against |
-| `src/ir/` | the A-normal-form IR, reification of a query's DAG into it, the verifier, lowering into DuckDB's parse tree, and emission |
+| `src/ir/` | the A-normal-form IR, reification of a query's DAG into it, the verifier, lowering into DuckDB's parse tree, and `compile` |
 | `src/arrow/` | Arrow schema contracts (phase 2) |
 | `src/node/` | the `@duckdb/node-api` adapter: driver types to DuckType, driver values to raw values, describing a source, running a compiled query, recognizing engine failures by their generated exception classes |
 | `src/index.ts` | the public entry, `mallard` |
 | `src/unsafe.ts` | the raw-SQL entry, `mallard/unsafe` |
 | `scripts/` | generators that read the engine or DuckDB's source and print modules |
-| `test/` | live tests against in-memory DuckDB 2.0, negative type tests, the wide-schema test, generator drift tests |
+| `test/` | live tests against in-memory DuckDB 2.0, the evaluator the differential tests compare against, negative type tests, the wide-schema test, generator drift tests |
+| `test/scale/` | the passes timed at two sizes, held to linear growth (`npm run test:scale`) |
 | `test/e2e/` | the CSV files, end to end (`npm run test:e2e`) |
 
 Each generated module is printed by `scripts/generate.ts`, landed with an edit, and compared with a fresh
@@ -404,6 +397,10 @@ overloads and costs, every part citing the source it mirrors, and checked agains
 
 - **Live**: every construct is run against an in-memory DuckDB 2.0 and its result compared with the engine's
   own answer.
+- **Differential**: random queries over a random table, and the lowering's pinned queries, are compiled and run
+  on DuckDB, and their rows compared with the rows an evaluator of the query DAG computes over the same rows in
+  memory (`test/harness/evaluate.ts`), apart from reification, lowering and DuckDB. The evaluator refuses by name
+  what it does not evaluate, so a query that strays outside it fails rather than agreeing by accident.
 - **End to end** (`test/e2e/`, read in place from `~/Downloads`): the test's own setup loads each CSV file
   once into a table with one DuckDB statement, outside Mallard; the table's schema parses into Mallard's types
   and renders back to exactly what DuckDB's `DESCRIBE` prints, and a typed query over the table returns what

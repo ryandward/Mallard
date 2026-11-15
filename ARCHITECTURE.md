@@ -177,7 +177,7 @@ rule: exhaustively for functions with few tuples, by sample for the rest.
         |  dead bindings, CSE, linear inlining, block fusion, sharing decisions
         v
  SELECT blocks, as nodes of the generated SQL AST
-        |  emit: document tree, ? parameters
+        |  print: DuckDB's parse tree as text, $n parameters
         v
  SQL text and its values
         |  run, in one transaction:
@@ -308,9 +308,12 @@ fused into it later keeps.
 "Optimal" means this normal form. Join order and physical plans stay with DuckDB, because only the engine has
 statistics.
 
-**Correctness.** Today's lowering (one CTE per node, nothing rewritten) stays in the codebase as the reference
-semantics. Differential tests generate random query DAGs over random tables, run both lowerings, and compare the
-results.
+**Correctness.** The reference semantics is an evaluator of the query DAG over rows held in memory, in the tests
+(`test/harness/evaluate.ts`), apart from reification, lowering and DuckDB; it refuses by name anything it does
+not evaluate. Differential tests generate random query DAGs over random tables, compile and run each on DuckDB,
+evaluate it, and compare the results. (Amended in Step 3. The reference was the first lowering, one CTE per
+node with nothing rewritten; it was retired once `compile` ran the IR pipeline and the two agreed, since it
+expanded every read of a shared expression and could not compile a deep chain at all.)
 
 ## 8. Contracts at the engine boundary
 
