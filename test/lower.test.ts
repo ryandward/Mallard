@@ -4,13 +4,14 @@
  * into one SELECT where the clause order allows. An item the SELECT below computes is substituted where it is read
  * once, and read by name over a subquery where it would be computed twice. A filter on an aggregate is a HAVING
  * conjunct, a grouping without keys is `GROUP BY ()`, an order names its column, and a parameter written twice is
- * one parameter. A chain of projections that each read a column twice writes text that grows by the same amount
- * at every step.
+ * one parameter. An expression an operator reads twice is computed once, under it, unless it can fail and every
+ * read of it is guarded. A chain of projections that each read a column twice, and a chain of expressions that
+ * each read the one before twice, write text that grows by the same amount at every step.
  */
 import type { DuckDBConnection } from '@duckdb/node-api';
 import { describe, expect, it } from 'vitest';
 import type { Schema } from '../src/ast/expr.ts';
-import { add, double, gt, isNotNull, multiply, tryCast } from '../src/ast/ops.ts';
+import { add, and, coalesce, double, gt, integer, isNotNull, lt, multiply, tryCast, type ScalarExpr } from '../src/ast/ops.ts';
 import { ascending, descending, groupBy, limit, orderBy, select, table, unordered, where, type Order, type Query, type Readable } from '../src/ast/relation.ts';
 import { emit } from '../src/ir/emit.ts';
 import { atBoundary } from '../src/node/engine_error.ts';
@@ -99,6 +100,60 @@ const CASES: readonly Case[] = [
     sql: 'SELECT "t"."id" AS "id", "t"."x" + $1 AS "s" FROM "main"."observations" AS "t" ORDER BY "s" DESC NULLS LAST, "id" ASC NULLS LAST',
   },
   {
+    name: 'an expression a projection reads twice is computed once, in a SELECT under it',
+    query: ok(
+      select(OBSERVATIONS, (c) => {
+        const shifted = add(c('x'), double(1));
+        return { d: multiply(shifted, shifted) };
+      }),
+    ),
+    sql: 'SELECT "t"."e1" * "t"."e1" AS "d" FROM (SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x", "t"."x" + $1 AS "e1" FROM "main"."observations" AS "t") AS "t"',
+  },
+  {
+    name: 'an expression a filter reads twice is computed under it, and left out of its output',
+    query: ok(
+      where(OBSERVATIONS, (c) => {
+        const shifted = add(c('x'), double(1));
+        return and(gt(shifted, double(0)), lt(shifted, double(2)));
+      }),
+    ),
+    sql: 'SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x" FROM (SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x", "t"."x" + $1 AS "e1" FROM "main"."observations" AS "t") AS "t" WHERE "t"."e1" > $2 AND "t"."e1" < $3',
+  },
+  {
+    name: 'an expression that can overflow is computed once where one of its reads runs on every row',
+    query: map(integer(1), (one) =>
+      select(OBSERVATIONS, (c) => {
+        const next = add(c('id'), one);
+        return { a: next, b: multiply(next, one) };
+      }),
+    ),
+    sql: 'SELECT "t"."e1" AS "a", "t"."e1" * $1 AS "b" FROM (SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x", "t"."id" + $1 AS "e1" FROM "main"."observations" AS "t") AS "t"',
+  },
+  {
+    name: 'an expression that can overflow stays at each read where every read of it is behind a COALESCE guard',
+    query: map(integer(1), (one) =>
+      select(OBSERVATIONS, (c) => {
+        const next = add(c('id'), one);
+        return { a: coalesce(c('id'), add(next, next)) };
+      }),
+    ),
+    sql: 'SELECT COALESCE("t"."id", "t"."id" + $1 + ("t"."id" + $1)) AS "a" FROM "main"."observations" AS "t"',
+  },
+  {
+    name: 'a grouping whose items share an expression of its groups is a projection over a SELECT of its keys and aggregates',
+    query: ok(
+      groupBy(
+        OBSERVATIONS,
+        (c) => ({ region: c('region') }),
+        (g) => {
+          const shifted = add(g.avg(g.rows('x')), double(1));
+          return { region: g.key('region'), a: shifted, b: multiply(shifted, shifted) };
+        },
+      ),
+    ),
+    sql: 'SELECT "t"."region" AS "region", "t"."e2" AS "a", "t"."e2" * "t"."e2" AS "b" FROM (SELECT "t"."region" AS "region", "avg"("t"."x") AS "e1", "avg"("t"."x") + $1 AS "e2" FROM "main"."observations" AS "t" GROUP BY "t"."region") AS "t"',
+  },
+  {
     name: 'a filter after the first rows reads them over a subquery',
     query: map(limit(byId(OBSERVATIONS), 3n), (firstRows) => where(unordered(firstRows), (c) => isNotNull(c('x')))),
     sql: 'SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x" FROM (SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x" FROM "main"."observations" AS "t" ORDER BY "id" ASC NULLS LAST LIMIT $1) AS "t" WHERE "t"."x" IS NOT NULL',
@@ -114,9 +169,17 @@ const doubled = (depth: number): Query<Doubled, never, 'unordered', Effect> =>
     select(OBSERVATIONS, (c) => ({ x: c('x') })),
   );
 
+/** `y = x + x`, then `y + y`, and so on, `depth` times, each step reading the one before twice: shared by identity, in one expression. */
+const doubling = <O>(start: ScalarExpr<'DOUBLE', 'nullable', 'row', O, never>, depth: number): ScalarExpr<'DOUBLE', 'nullable', 'row', O, never> =>
+  Array.from({ length: depth }, () => 'step' as const).reduce<ScalarExpr<'DOUBLE', 'nullable', 'row', O, never>>((value) => add(value, value), start);
+
+const sharedChain = (depth: number): Query<Doubled, never, 'unordered', Effect> => select(OBSERVATIONS, (c) => ({ x: doubling(c('x'), depth) }));
+
 const sqlOf = (query: Result<AnyQuery, unknown>): Result<string, unknown> => andThen(query, (each) => map(emit(each), (rendered) => rendered.sql));
 
 const lengthOf = (depth: number): Result<number, unknown> => map(emit(doubled(depth)), (rendered) => rendered.sql.length);
+
+const sharedLengthOf = (depth: number): Result<number, unknown> => map(emit(sharedChain(depth)), (rendered) => rendered.sql.length);
 
 /** Both pipelines on a query, where it was built. */
 const bothOf = async (connection: DuckDBConnection, query: Result<AnyQuery, unknown>): Promise<Result<Compared, unknown>> => {
@@ -128,7 +191,8 @@ const bothOf = async (connection: DuckDBConnection, query: Result<AnyQuery, unkn
   }
 };
 
-const RUNS: readonly Named[] = [...CASES, { name: 'x = x + x, 30 deep', query: ok(doubled(30)) }];
+/** The queries run against today's lowering, which writes a shared expression out at every read: the chain shared by identity only as deep as that text stays small, 4,096 copies of its column. */
+const RUNS: readonly Named[] = [...CASES, { name: 'x = x + x, 30 deep', query: ok(doubled(30)) }, { name: 'y = y + y shared by identity, 12 deep', query: ok(sharedChain(12)) }];
 
 describe('block fusion', () => {
   it('writes the SQL each rule of the block algebra says', () => {
@@ -141,7 +205,15 @@ describe('block fusion', () => {
     expect(map(growth, (steps) => ({ even: steps.first === steps.second, perStep: steps.first / 10 }))).toEqual(ok({ even: true, perStep: 46 }));
   });
 
-  it("returns the rows today's lowering returns, for every pinned query and for the chain", async () => {
+  it('writes text that grows by the same amount for each step of an expression that reads the one before twice', () => {
+    // Names from e20 to e39 have two digits each, so every step from depth 20 to 40 writes the same text: a SELECT
+    // of the relation's three columns and one hidden column, `"t"."e20" + "t"."e20" AS "e21"`, over the one below. A
+    // hidden column is carried only up to the layer that reads it, so no layer carries the ones below it.
+    const growth = andThen(sharedLengthOf(20), (twenty) => andThen(sharedLengthOf(30), (thirty) => map(sharedLengthOf(40), (forty) => ({ first: thirty - twenty, second: forty - thirty }))));
+    expect(map(growth, (steps) => ({ even: steps.first === steps.second, perStep: steps.first / 10 }))).toEqual(ok({ even: true, perStep: 112 }));
+  });
+
+  it("returns the rows today's lowering returns, for every pinned query and for the chains", async () => {
     const outcomes = await withEngine(async (connection) => {
       await atBoundary(connection.run(CREATE));
       return inOrder(RUNS, async (each) => ({ name: each.name, both: await bothOf(connection, each.query) }));

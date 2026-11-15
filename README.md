@@ -65,11 +65,12 @@ stays as the reference the new pipeline is tested against, on random queries ove
 
 ## Status
 
-- Done: the generators and their drift tests; the IR, reification and the verifier; the printer; and block
-  fusion, a lowering into as few SELECTs as SQL allows without computing anything twice, which returns the same
-  rows as today's lowering on 1,000 random queries.
-- Next: expression sharing and the normal-form check, then `compile` and `run` moved onto the new pipeline; then
-  the front-end laws, a generator for a database's catalog, and windows and joins from the generated tables.
+- Done: the generators and their drift tests; the IR, reification and the verifier; the printer; and the
+  lowering, which fuses operators into as few SELECTs as SQL allows, computes an expression read twice once, and
+  writes text linear in the query however deep its sharing goes. It returns the same rows as today's lowering
+  on 1,000 random queries.
+- Next: the normal-form check, then `compile` and `run` moved onto the new pipeline; then the front-end laws, a
+  generator for a database's catalog, and windows and joins from the generated tables.
 
 `compile` still uses the reference lowering in `src/anf/compile.ts`.
 

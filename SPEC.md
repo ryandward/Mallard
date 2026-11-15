@@ -297,6 +297,16 @@ linearly along a chain of projections that each read a column twice. An order na
 grouping without keys is `GROUP BY ()`, one row even on no rows, whatever a projection fused into it later keeps.
 A relation read twice is a WITH entry, MATERIALIZED when its rows are not determined.
 
+An expression an operator reads twice is computed once, as a hidden column of a SELECT under the operator, which
+the operator reads by name and leaves out of its output; an expression read twice by another shared expression
+is computed one SELECT further down, and a hidden column is carried up only as far as its last reader, so the
+text grows linearly however deep the sharing goes. Moving an expression under its readers evaluates it on every
+row, so it moves only where that changes nothing: where it cannot fail, or where one of its reads already runs on
+every row. A read behind a COALESCE operand after the first, or anywhere in a filter, runs only on some rows; an
+expression that can fail and is read only there stays at each read, and a volatile one read there is an issue
+(`shared-across-guard`). A grouping whose items share an expression of its keys and aggregates becomes a SELECT
+of those keys and aggregates, with a projection above it that shares the expression like any other.
+
 `print(statement, sources)` (`src/emit/print.ts`) writes the tree as text DuckDB parses back to the same tree.
 Each parameter is written `$n`, numbered from 1 by where the text first writes it, and `print` lists each
 identifier once, n-th. DuckDB binds `$n` to the n-th value whatever order its parser reads the text in, and a

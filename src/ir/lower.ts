@@ -1,6 +1,6 @@
 /**
  * Lowering: a program in A-normal form, into DuckDB 2.0's own parse tree (`src/emit/sql_ast.generated.ts`), in as
- * few SELECTs as SQL allows without computing anything twice (ARCHITECTURE.md, section 7, passes 3 to 5).
+ * few SELECTs as SQL allows without computing anything twice (ARCHITECTURE.md, section 7, passes 3 to 6).
  *
  * A relation read once fuses into the SELECT that reads it, where the order of a SELECT's clauses (FROM, WHERE,
  * GROUP BY, HAVING, SELECT, ORDER BY, LIMIT) allows: a filter becomes a WHERE conjunct, or a HAVING conjunct after
@@ -17,6 +17,17 @@
  * copies nothing. A key written as a bare parameter is grouped by name over a subquery instead, since DuckDB refuses
  * a parameter in GROUP BY (`GroupBinder`). Where the clause order or these rules forbid fusing, the SELECT below
  * becomes a subquery the next one reads by name.
+ *
+ * An expression an operator reads twice is computed once, as a hidden column of a SELECT under the operator, which
+ * the operator reads by name and leaves out of its output. An expression read twice by another shared expression is
+ * computed one SELECT further down, so the text grows linearly however deep the sharing goes. Computing an
+ * expression under its readers evaluates it on every row, so it moves only where that changes nothing: where it
+ * cannot fail, or where one of its reads already runs on every row. A read behind a COALESCE operand after the
+ * first runs only where the operands before it are NULL, and a read in a filter only on the rows DuckDB's adaptive
+ * filter has not already rejected (`execute_conjunction.cpp`); an expression that can fail and is read only there
+ * stays at each read. A volatile expression read there cannot be both evaluated once and guarded, and is an issue.
+ * A grouping whose items share an expression of its keys and aggregates becomes a SELECT of those keys and
+ * aggregates, with a projection above it that shares the expression like any other.
  *
  * A relation read twice is a WITH entry, MATERIALIZED when its rows are not determined: DuckDB 2.0 may inline any
  * other (`cte_inlining.cpp`), and inlined, it would be evaluated again for each read. A parameter is DuckDB's
@@ -42,6 +53,7 @@ import type {
   TableRef,
   TypeExpression,
 } from '../emit/sql_ast.generated.ts';
+import type { Level } from '../types/axes.ts';
 import { SCALAR_SQL } from '../types/catalog.generated.ts';
 import type { DuckType } from '../types/duck_type.ts';
 import { all, andThen, failed, gather, itemsOf, map, ok, type NonEmpty, type Result } from '../types/result.ts';
@@ -60,14 +72,18 @@ import {
   type RelationName,
 } from './ir.ts';
 
-/** A name the program reads without binding it: lowering met a program the verifier would refuse. */
+/**
+ * Why a program has no tree: a name it reads without binding it, which the verifier would refuse; or a volatile
+ * expression shared across a guard, which cannot be both evaluated once and evaluated only where the guard holds.
+ */
 export type LowerIssue =
   | { readonly issue: 'unbound-relation'; readonly name: RelationName }
   | { readonly issue: 'unbound-expression'; readonly name: ExpressionName }
   | { readonly issue: 'unbound-column'; readonly column: string }
   | { readonly issue: 'unbound-key'; readonly key: string }
   | { readonly issue: 'unbound-parameter' }
-  | { readonly issue: 'empty-output'; readonly at: RelationName };
+  | { readonly issue: 'empty-output'; readonly at: RelationName }
+  | { readonly issue: 'shared-across-guard'; readonly name: ExpressionName };
 
 /** A program lowered: DuckDB's tree, the parameter each identifier binds, and the raw sources it reads. */
 export interface Lowered {
@@ -76,10 +92,35 @@ export interface Lowered {
   readonly raw: ReadonlyMap<string, UnverifiedSql>;
 }
 
-/** What lowering reads by name: expressions, and each parameter's identifier. */
+/** An atom an operation reads, and whether the operation evaluates it only on some rows. */
+interface Operand {
+  readonly atom: Atom;
+  readonly guarded: boolean;
+}
+
+/** A read of a bound expression by another. */
+interface Edge {
+  readonly child: ExpressionName;
+  readonly reader: ExpressionName;
+  /** Whether the reader evaluates it only on some rows. */
+  readonly guarded: boolean;
+  /** Whether the reader is an aggregate, which reads it on the rows below its grouping. */
+  readonly aggregated: boolean;
+}
+
+/** Who reads each bound expression, and the bindings in the program's order and with readers first. */
+interface Readers {
+  readonly edges: ReadonlyMap<ExpressionName, readonly Edge[]>;
+  readonly ordered: readonly ExpressionBinding[];
+  readonly readersFirst: readonly ExpressionBinding[];
+}
+
+/** What lowering reads by name: expressions, each parameter's identifier, who reads what, and the hidden column each shared expression is computed in under the block being written. */
 interface Lowering {
   readonly expressions: ReadonlyMap<ExpressionName, ExpressionBinding>;
   readonly identifiers: ReadonlyMap<AnyParam, string>;
+  readonly readers: Readers;
+  readonly hoisted: ReadonlyMap<ExpressionName, string>;
 }
 
 /** A name already bound, or not. */
@@ -165,11 +206,11 @@ const COMPARISONS = {
 type Junction = 'CONJUNCTION_AND' | 'CONJUNCTION_OR';
 
 /** The operands of a conjunction, its nested conjunctions of the same kind merged, as DuckDB's parser merges them. */
-const operandsOf = (kind: Junction, expression: ParsedExpression): readonly ParsedExpression[] =>
-  expression.class === 'CONJUNCTION' && expression.type === kind ? expression.children.flatMap((child) => operandsOf(kind, child)) : [expression];
+const junctionOperands = (kind: Junction, expression: ParsedExpression): readonly ParsedExpression[] =>
+  expression.class === 'CONJUNCTION' && expression.type === kind ? expression.children.flatMap((child) => junctionOperands(kind, child)) : [expression];
 
 const junctionOf = (kind: Junction, first: ParsedExpression, rest: readonly ParsedExpression[]): ParsedExpression => {
-  const merged = gather([first, ...rest].flatMap((operand) => operandsOf(kind, operand)));
+  const merged = gather([first, ...rest].flatMap((operand) => junctionOperands(kind, operand)));
   switch (merged.gathered) {
     case 'none':
       return first;
@@ -238,6 +279,7 @@ const parameterOf = (param: AnyParam, lowering: Lowering): Result<ParsedExpressi
   }
 };
 
+/** An atom, written: a bound expression computed under the block is read by its hidden column, and any other is written where it is read. */
 const atomWritten = (atom: Atom, resolve: Resolve, lowering: Lowering): Result<Written, LowerIssue> => {
   switch (atom.atom) {
     case 'column':
@@ -247,12 +289,19 @@ const atomWritten = (atom: Atom, resolve: Resolve, lowering: Lowering): Result<W
     case 'param':
       return map(parameterOf(atom.param, lowering), (expression): Written => ({ expression, shape: 'parameter', reads: [] }));
     case 'expression': {
-      const seen = seenIn(lowering.expressions, atom.name);
-      switch (seen.seen) {
-        case 'no':
-          return failed({ issue: 'unbound-expression', name: atom.name });
+      const hidden = seenIn(lowering.hoisted, atom.name);
+      switch (hidden.seen) {
         case 'yes':
-          return operationWritten(seen.binding.operation, resolve, lowering);
+          return resolve.column(hidden.binding);
+        case 'no': {
+          const seen = seenIn(lowering.expressions, atom.name);
+          switch (seen.seen) {
+            case 'no':
+              return failed({ issue: 'unbound-expression', name: atom.name });
+            case 'yes':
+              return operationWritten(seen.binding.operation, resolve, lowering);
+          }
+        }
       }
     }
   }
@@ -291,6 +340,375 @@ const operationWritten = (operation: Operation, resolve: Resolve, lowering: Lowe
   }
 };
 
+/** The atoms an operation reads, each marked where the operation evaluates it only on some rows: a COALESCE operand after the first, evaluated only where those before it are NULL. */
+const operandsOf = (operation: Operation): readonly Operand[] => {
+  switch (operation.op) {
+    case 'binary':
+      return [
+        { atom: operation.left, guarded: false },
+        { atom: operation.right, guarded: false },
+      ];
+    case 'not':
+    case 'is-null':
+    case 'is-not-null':
+    case 'cast':
+    case 'try-cast':
+      return [{ atom: operation.operand, guarded: false }];
+    case 'coalesce':
+      return [{ atom: operation.operands.first, guarded: false }, ...operation.operands.rest.map((atom): Operand => ({ atom, guarded: true }))];
+    case 'count-rows':
+      return [];
+    case 'aggregate':
+      return [{ atom: operation.argument, guarded: false }];
+  }
+};
+
+const isAggregate = (operation: Operation): boolean => {
+  switch (operation.op) {
+    case 'count-rows':
+    case 'aggregate':
+      return true;
+    case 'binary':
+    case 'not':
+    case 'is-null':
+    case 'is-not-null':
+    case 'cast':
+    case 'try-cast':
+    case 'coalesce':
+      return false;
+  }
+};
+
+/** The bound expression an atom reads, where it reads one. */
+const boundIn = (atom: Atom): readonly ExpressionName[] => {
+  switch (atom.atom) {
+    case 'expression':
+      return [atom.name];
+    case 'column':
+    case 'key':
+    case 'param':
+      return [];
+  }
+};
+
+const edgesOutOf = (binding: ExpressionBinding): readonly Edge[] =>
+  operandsOf(binding.operation).flatMap((operand) => boundIn(operand.atom).map((child): Edge => ({ child, reader: binding.name, guarded: operand.guarded, aggregated: isAggregate(binding.operation) })));
+
+const readersOf = (program: Program): Readers => ({
+  edges: Map.groupBy(program.expressions.flatMap(edgesOutOf), (edge) => edge.child),
+  ordered: program.expressions,
+  readersFirst: program.expressions.toReversed(),
+});
+
+const edgesTo = (readers: Readers, name: ExpressionName): readonly Edge[] => {
+  const seen = seenIn(readers.edges, name);
+  switch (seen.seen) {
+    case 'yes':
+      return seen.binding;
+    case 'no':
+      return [];
+  }
+};
+
+/**
+ * Where an operator's expressions are evaluated: on rows, or on the groups of a grouping, where an aggregate is a
+ * value of its group and what the aggregate reads is evaluated on the rows below.
+ */
+type Context = 'rows' | 'groups';
+
+/** Whether sharing in this context follows an aggregate into what it reads. */
+const followsAggregates = (context: Context): boolean => {
+  switch (context) {
+    case 'rows':
+      return true;
+    case 'groups':
+      return false;
+  }
+};
+
+/** An atom an operator writes, and whether the operator evaluates it only on some rows. */
+interface Root {
+  readonly atom: Atom;
+  readonly guarded: boolean;
+}
+
+const everyRow = (atom: Atom): Root => ({ atom, guarded: false });
+
+/** A root that reads a bound expression, by the expression's name. */
+interface RootRead {
+  readonly name: ExpressionName;
+  readonly root: Root;
+}
+
+const rootsTo = (reads: ReadonlyMap<ExpressionName, readonly RootRead[]>, name: ExpressionName): readonly Root[] => {
+  const seen = seenIn(reads, name);
+  switch (seen.seen) {
+    case 'yes':
+      return seen.binding.map((read) => read.root);
+    case 'no':
+      return [];
+  }
+};
+
+/** What sharing does with an expression an operator reaches: writes it at each read, computes it once under the operator, or can do neither. */
+type Hoist = 'inline' | 'hoisted' | 'conflict';
+
+/** How a read evaluates what it reads: whether on every row, and whether only on some. */
+interface Evaluation {
+  readonly everyRow: boolean;
+  readonly someRows: boolean;
+}
+
+/** How an operator reaches a bound expression: not at all, or how many times it is read, how those reads evaluate it, and what sharing does with it. */
+type Reach = { readonly reached: 'no' } | { readonly reached: 'yes'; readonly reads: number; readonly evaluation: Evaluation; readonly hoist: Hoist };
+
+type Reaches = ReadonlyMap<ExpressionName, Reach>;
+
+const UNREACHED: Reach = { reached: 'no' };
+
+const reachIn = (reaches: Reaches, name: ExpressionName): Reach => {
+  const seen = seenIn(reaches, name);
+  switch (seen.seen) {
+    case 'yes':
+      return seen.binding;
+    case 'no':
+      return UNREACHED;
+  }
+};
+
+const fromRoot = (root: Root): Evaluation => ({ everyRow: !root.guarded, someRows: root.guarded });
+
+/** How a reader evaluates what it reads: a hoisted reader on every row of the SELECT it is computed in, and any other as it is itself reached. */
+const evaluationsOf = (reach: Reach): readonly Evaluation[] => {
+  switch (reach.reached) {
+    case 'no':
+      return [];
+    case 'yes':
+      switch (reach.hoist) {
+        case 'hoisted':
+          return [{ everyRow: true, someRows: false }];
+        case 'inline':
+        case 'conflict':
+          return [reach.evaluation];
+      }
+  }
+};
+
+const GUARDED: Evaluation = { everyRow: false, someRows: true };
+
+const fromEdge = (edge: Edge, context: Context, reaches: Reaches): readonly Evaluation[] =>
+  edge.aggregated && !followsAggregates(context) ? [] : evaluationsOf(reachIn(reaches, edge.reader)).map((reader) => (edge.guarded ? GUARDED : reader));
+
+/** Whether a binding of this level can be computed under an operator in this context: over a grouping, only an expression of its groups, which has a key or an aggregate under it for the SELECT beneath to compute. */
+const sharedAt = (level: Level, context: Context): boolean => {
+  switch (context) {
+    case 'rows':
+      return true;
+    case 'groups':
+      switch (level) {
+        case 'group':
+          return true;
+        case 'const':
+        case 'row':
+        case 'window':
+          return false;
+      }
+  }
+};
+
+/**
+ * What sharing does with an expression read twice. One that cannot fail is computed once under its readers. One
+ * that can fail is moved only when one of its reads already runs on every row, so that moving it raises nothing
+ * new. A volatile one must be evaluated once, which a read that runs only on some rows forbids.
+ */
+const hoistByPurity = (binding: ExpressionBinding, evaluation: Evaluation): Hoist => {
+  switch (binding.purity) {
+    case 'volatile':
+      return evaluation.someRows ? 'conflict' : 'hoisted';
+    case 'pure':
+    case 'stable':
+      return binding.effects.length === 0 || evaluation.everyRow ? 'hoisted' : 'inline';
+  }
+};
+
+const hoistOf = (binding: ExpressionBinding, context: Context, reads: number, evaluation: Evaluation): Hoist =>
+  reads < 2 || isAggregate(binding.operation) || !sharedAt(binding.level, context) ? 'inline' : hoistByPurity(binding, evaluation);
+
+/** How an operator reaches a binding, from its roots and from its readers, each of which is already known. */
+const reachOf = (binding: ExpressionBinding, context: Context, roots: readonly Root[], reaches: Reaches, readers: Readers): Reach => {
+  const evaluations = [...roots.map(fromRoot), ...edgesTo(readers, binding.name).flatMap((edge) => fromEdge(edge, context, reaches))];
+  const evaluation: Evaluation = { everyRow: evaluations.some((each) => each.everyRow), someRows: evaluations.some((each) => each.someRows) };
+  return evaluations.length === 0 ? UNREACHED : { reached: 'yes', reads: evaluations.length, evaluation, hoist: hoistOf(binding, context, evaluations.length, evaluation) };
+};
+
+const isReached = (reach: Reach): boolean => {
+  switch (reach.reached) {
+    case 'no':
+      return false;
+    case 'yes':
+      return true;
+  }
+};
+
+const isHoisted = (reach: Reach): boolean => {
+  switch (reach.reached) {
+    case 'no':
+      return false;
+    case 'yes':
+      switch (reach.hoist) {
+        case 'hoisted':
+          return true;
+        case 'inline':
+        case 'conflict':
+          return false;
+      }
+  }
+};
+
+type Depths = ReadonlyMap<ExpressionName, number>;
+
+const depthIn = (depths: Depths, name: ExpressionName): number => {
+  const seen = seenIn(depths, name);
+  switch (seen.seen) {
+    case 'yes':
+      return seen.binding;
+    case 'no':
+      return 0;
+  }
+};
+
+/** The layer a binding is computed in when it is hoisted; the deepest layer under it when it is written inline. */
+const layerOf = (name: ExpressionName, reaches: Reaches, depths: Depths): number => depthIn(depths, name) + (isHoisted(reachIn(reaches, name)) ? 1 : 0);
+
+/** The deepest layer among the hoisted expressions a binding is computed from, reading through those written inline: 0 when there are none. */
+const depthOf = (binding: ExpressionBinding, context: Context, reaches: Reaches, depths: Depths): number =>
+  isAggregate(binding.operation) && !followsAggregates(context)
+    ? 0
+    : operandsOf(binding.operation)
+        .flatMap((operand) => boundIn(operand.atom))
+        .reduce((deepest, child) => Math.max(deepest, layerOf(child, reaches, depths)), 0);
+
+type Tops = ReadonlyMap<ExpressionName, number>;
+
+const topIn = (tops: Tops, name: ExpressionName): number => {
+  const seen = seenIn(tops, name);
+  switch (seen.seen) {
+    case 'yes':
+      return seen.binding;
+    case 'no':
+      return 0;
+  }
+};
+
+/** The highest layer a reader reads a binding from: its own when it is hoisted, the highest that reads it when it is written inline. */
+const readerTop = (edge: Edge, context: Context, reaches: Reaches, depths: Depths, tops: Tops): readonly number[] =>
+  edge.aggregated && !followsAggregates(context) ? [] : isReached(reachIn(reaches, edge.reader)) ? [isHoisted(reachIn(reaches, edge.reader)) ? depthIn(depths, edge.reader) + 1 : topIn(tops, edge.reader)] : [];
+
+/** The highest layer that reads a binding, reading through those written inline: unbounded where the operator itself reads it. */
+const topOf = (binding: ExpressionBinding, context: Context, roots: readonly Root[], reaches: Reaches, depths: Depths, tops: Tops, readers: Readers): number =>
+  edgesTo(readers, binding.name)
+    .flatMap((edge) => readerTop(edge, context, reaches, depths, tops))
+    .reduce((highest, top) => Math.max(highest, top), roots.length === 0 ? 0 : Number.POSITIVE_INFINITY);
+
+/**
+ * A shared expression an operator reads, the layer under the operator it is computed in, the hidden column that
+ * holds it, and the highest layer that reads it, which the column is carried up to and no further.
+ */
+interface Planned {
+  readonly binding: ExpressionBinding;
+  readonly layer: number;
+  readonly column: string;
+  readonly top: number;
+}
+
+/** An aggregate a grouping's items read, and the column that holds it when the grouping's items are a projection above it. */
+interface Leaf {
+  readonly binding: ExpressionBinding;
+  readonly column: string;
+}
+
+/** How an operator's shared expressions are computed under it, and, over a grouping, the aggregates its items read. */
+interface Plan {
+  readonly hoisted: readonly Planned[];
+  readonly aggregates: readonly Leaf[];
+}
+
+const UNSHARED: Plan = { hoisted: [], aggregates: [] };
+
+/** A hidden column's name: its binding's, made longer than every name it could meet where one of them is the same. */
+const hiddenName = (name: ExpressionName, taken: ReadonlySet<string>, padding: string): string => (taken.has(name) ? `${name}${padding}` : name);
+
+const conflictsOf = (binding: ExpressionBinding, reaches: Reaches): readonly LowerIssue[] => {
+  const reach = reachIn(reaches, binding.name);
+  switch (reach.reached) {
+    case 'no':
+      return [];
+    case 'yes':
+      switch (reach.hoist) {
+        case 'conflict':
+          return [{ issue: 'shared-across-guard', name: binding.name }];
+        case 'inline':
+        case 'hoisted':
+          return [];
+      }
+  }
+};
+
+/** How an operator reaches each expression, how deep each one's shared operands lie, and the highest layer that reads each. */
+interface Sharing {
+  readonly reaches: Reaches;
+  readonly depths: Depths;
+  readonly tops: Tops;
+}
+
+/**
+ * Which expressions an operator shares, the layer each is computed in, and how far up each is read: in a pass with
+ * readers first, how each expression is reached; in a pass in the program's order, how deep each one's shared
+ * operands lie; and in a pass with readers first again, the highest layer that reads each.
+ */
+const sharedIn = (roots: readonly Root[], context: Context, readers: Readers): Sharing => {
+  const reads: ReadonlyMap<ExpressionName, readonly RootRead[]> = Map.groupBy(
+    roots.flatMap((root) => boundIn(root.atom).map((name): RootRead => ({ name, root }))),
+    (read) => read.name,
+  );
+  const reaches = new Map<ExpressionName, Reach>();
+  for (const binding of readers.readersFirst) {
+    reaches.set(binding.name, reachOf(binding, context, rootsTo(reads, binding.name), reaches, readers));
+  }
+  const depths = new Map<ExpressionName, number>();
+  for (const binding of readers.ordered) {
+    depths.set(binding.name, depthOf(binding, context, reaches, depths));
+  }
+  const tops = new Map<ExpressionName, number>();
+  for (const binding of readers.readersFirst) {
+    tops.set(binding.name, topOf(binding, context, rootsTo(reads, binding.name), reaches, depths, tops, readers));
+  }
+  return { reaches, depths, tops };
+};
+
+/** An operator's plan for sharing: what it computes under itself, in which layer, in which hidden column, named apart from `taken`. */
+const planOf = (roots: readonly Root[], context: Context, taken: ReadonlySet<string>, lowering: Lowering): Result<Plan, LowerIssue> => {
+  const readers = lowering.readers;
+  const { reaches, depths, tops } = sharedIn(roots, context, readers);
+  const padding = '_'.repeat(1 + [...taken].reduce((longest, name) => Math.max(longest, name.length), 0));
+  const conflicts = gather(readers.ordered.flatMap((binding) => conflictsOf(binding, reaches)));
+  switch (conflicts.gathered) {
+    case 'some':
+      return { result: 'failed', issues: conflicts.items };
+    case 'none':
+      return ok({
+        hoisted: readers.ordered.flatMap((binding): readonly Planned[] =>
+          isHoisted(reachIn(reaches, binding.name))
+            ? [{ binding, layer: depthIn(depths, binding.name) + 1, column: hiddenName(binding.name, taken, padding), top: topIn(tops, binding.name) }]
+            : [],
+        ),
+        aggregates: readers.ordered.flatMap((binding): readonly Leaf[] =>
+          isAggregate(binding.operation) && isReached(reachIn(reaches, binding.name)) ? [{ binding, column: hiddenName(binding.name, taken, padding) }] : [],
+        ),
+      });
+  }
+};
+
 /** An output column of a SELECT: its name, the expression computing it, and what copying that expression costs. */
 interface Item {
   readonly name: string;
@@ -298,34 +716,43 @@ interface Item {
   readonly shape: Shape;
 }
 
+/** An output column to write: its name, and how it is written over the block it is written over. */
+interface Source {
+  readonly name: string;
+  readonly write: (resolve: Resolve) => Result<Written, LowerIssue>;
+}
+
+const sourceOf = (named: NamedAtom, lowering: Lowering): Source => ({ name: named.name, write: (resolve) => atomWritten(named.value, resolve, lowering) });
+
 type Grouping = { readonly grouped: 'no' } | { readonly grouped: 'yes'; readonly keys: readonly ParsedExpression[] };
 
 /** A SELECT's ORDER BY and LIMIT, which close it: nothing after them fuses into it. */
 type Closing = { readonly closed: 'no' } | { readonly closed: 'yes'; readonly orders: readonly OrderByNode[]; readonly limit: Nullable<ParsedExpression> };
 
-/** A SELECT being built: what it reads, its clauses so far, and its output columns. */
+/** A SELECT being built: what it reads, its clauses so far, and its output columns, in order and by name. */
 interface Block {
   readonly from: TableRef;
   readonly where: readonly ParsedExpression[];
   readonly grouping: Grouping;
   readonly having: readonly ParsedExpression[];
   readonly items: NonEmpty<Item>;
+  readonly named: ReadonlyMap<string, Item>;
   readonly closing: Closing;
 }
+
+const namedOf = (items: NonEmpty<Item>): ReadonlyMap<string, Item> => new Map(itemsOf(items).map((item) => [item.name, item]));
+
+const withItems = (block: Block, items: NonEmpty<Item>): Block => ({ ...block, items, named: namedOf(items) });
 
 const tableNamed = (path: readonly string[]): TableRef => ({ type: 'BASE_TABLE', alias: ROW, column_name_alias: [], qualified_name: { path } });
 
 const readItem = (name: string): Item => ({ name, expression: columnOf(name), shape: 'column' });
 
 /** A block that reads `from` and outputs each of its columns as it is. */
-const readThrough = (from: TableRef, names: NonEmpty<string>): Block => ({
-  from,
-  where: [],
-  grouping: { grouped: 'no' },
-  having: [],
-  items: { first: readItem(names.first), rest: names.rest.map(readItem) },
-  closing: { closed: 'no' },
-});
+const readThrough = (from: TableRef, names: NonEmpty<string>): Block => {
+  const items = { first: readItem(names.first), rest: names.rest.map(readItem) };
+  return { from, where: [], grouping: { grouped: 'no' }, having: [], items, named: namedOf(items), closing: { closed: 'no' } };
+};
 
 /** The reads a copy of an item counts: one for an item computed again wherever it is copied, none for any other. */
 const readsOfCopy = (item: Item): readonly string[] => {
@@ -341,12 +768,12 @@ const readsOfCopy = (item: Item): readonly string[] => {
 
 /** A column of a block, as the block computes it. */
 const itemNamed = (block: Block, name: string): Result<Item, LowerIssue> => {
-  const named = gather(itemsOf(block.items).filter((item) => item.name === name));
-  switch (named.gathered) {
-    case 'none':
+  const seen = seenIn(block.named, name);
+  switch (seen.seen) {
+    case 'no':
       return failed({ issue: 'unbound-column', column: name });
-    case 'some':
-      return ok(named.items.first);
+    case 'yes':
+      return ok(seen.binding);
   }
 };
 
@@ -357,6 +784,12 @@ const copied = (block: Block, name: string): Result<Written, LowerIssue> => map(
 const rowsResolve = (block: Block): Resolve => ({
   column: (name) => copied(block, name),
   key: (name) => failed({ issue: 'unbound-key', key: name }),
+});
+
+/** How expressions over a grouping's keys and aggregates read them where they are columns of the SELECT below: each key by its own name. */
+const leafResolve = (block: Block): Resolve => ({
+  column: (name) => copied(block, name),
+  key: (name) => copied(block, name),
 });
 
 /** A grouping's key, written. */
@@ -481,6 +914,10 @@ const nonEmpty = <T>(items: readonly T[], at: RelationName): Result<NonEmpty<T>,
   }
 };
 
+/** A block's output cut back to the columns of the relation it computes, leaving out the hidden columns of the SELECTs under it. */
+const restricted = (block: Block, relation: Block, at: RelationName): Result<Block, LowerIssue> =>
+  map(nonEmpty(itemsOf(block.items).filter((item) => relation.named.has(item.name)), at), (items) => withItems(block, items));
+
 /** What an operator wrote over a block, and its written expressions, which decide whether it may fuse there. */
 interface Attempt<T> {
   readonly value: T;
@@ -508,30 +945,106 @@ const readsOnce = <T>(attempt: Attempt<T>): boolean => {
   return new Set(reads).size === reads.length;
 };
 
-const filtered = (input: Block, predicate: Atom, lowering: Lowering): Result<Block, LowerIssue> =>
+const itemsAttempt = (sources: readonly Source[], resolve: Resolve): Result<Attempt<readonly Item[]>, LowerIssue> =>
   map(
-    writtenOver(open(input), (over) => map(atomWritten(predicate, rowsResolve(over), lowering), (written) => ({ value: written.expression, written: [written] })), readsNone),
-    ({ block, value }): Block => {
-      switch (block.grouping.grouped) {
-        case 'no':
-          return { ...block, where: [...block.where, value] };
-        case 'yes':
-          return { ...block, having: [...block.having, value] };
-      }
-    },
-  );
-
-const itemWritten = (named: NamedAtom, resolve: Resolve, lowering: Lowering): Result<Written, LowerIssue> => atomWritten(named.value, resolve, lowering);
-
-const itemsAttempt = (items: readonly NamedAtom[], resolve: Resolve, lowering: Lowering): Result<Attempt<readonly Item[]>, LowerIssue> =>
-  map(
-    all(items.map((named) => map(itemWritten(named, resolve, lowering), (written) => ({ item: { name: named.name, expression: written.expression, shape: written.shape } satisfies Item, written })))),
+    all(sources.map((source) => map(source.write(resolve), (written) => ({ item: { name: source.name, expression: written.expression, shape: written.shape } satisfies Item, written })))),
     (made) => ({ value: made.map((each) => each.item), written: made.map((each) => each.written) }),
   );
 
+/** A block with an operator's shared expressions computed under it, and the hidden column that holds each. */
+interface Layered {
+  readonly block: Block;
+  readonly hoisted: ReadonlyMap<ExpressionName, string>;
+}
+
+/** Whether a column of the layer below is carried through this layer: every column of the relation, and a hidden column while a higher layer, or the operator, still reads it. */
+const carried = (name: string, layer: number, tops: ReadonlyMap<string, number>): boolean => {
+  const seen = seenIn(tops, name);
+  switch (seen.seen) {
+    case 'no':
+      return true;
+    case 'yes':
+      return seen.binding > layer;
+  }
+};
+
+/** The output columns of the layer below that this layer carries, read through as they are. */
+const passThrough = (block: Block, layer: number, tops: ReadonlyMap<string, number>): readonly Source[] =>
+  itemsOf(block.items)
+    .filter((item) => carried(item.name, layer, tops))
+    .map((item): Source => ({ name: item.name, write: (resolve) => resolve.column(item.name) }));
+
+/** The layers of a plan, lowest first. */
+const layersOf = (plan: Plan): readonly number[] => [...new Set(plan.hoisted.map((each) => each.layer))].toSorted((lower, higher) => lower - higher);
+
+/** One layer: what the layers above still read, carried through, and this layer's shared expressions, each written over the layers below it. */
+const layerOver = (below: Layered, layer: number, plan: Plan, resolveOf: (block: Block) => Resolve, lowering: Lowering, at: RelationName): Result<Layered, LowerIssue> => {
+  const opened = open(below.block);
+  const reading: Lowering = { ...lowering, hoisted: below.hoisted };
+  const members = plan.hoisted.filter((each) => each.layer === layer);
+  const tops = new Map(plan.hoisted.map((each): readonly [string, number] => [each.column, each.top]));
+  const sources: readonly Source[] = [
+    ...passThrough(opened, layer, tops),
+    ...members.map((member): Source => ({ name: member.column, write: (resolve) => operationWritten(member.binding.operation, resolve, reading) })),
+  ];
+  return andThen(writtenOver(opened, (over) => itemsAttempt(sources, resolveOf(over)), readsOnce), ({ block, value }) =>
+    map(
+      nonEmpty(value, at),
+      (items): Layered => ({ block: withItems(block, items), hoisted: new Map([...below.hoisted, ...members.map((member): readonly [ExpressionName, string] => [member.binding.name, member.column])]) }),
+    ),
+  );
+};
+
+/** A block with each layer of a plan built over it, lowest first. */
+const layered = (base: Layered, plan: Plan, resolveOf: (block: Block) => Resolve, lowering: Lowering, at: RelationName): Result<Layered, LowerIssue> =>
+  layersOf(plan).reduce<Result<Layered, LowerIssue>>((built, layer) => andThen(built, (below) => layerOver(below, layer, plan, resolveOf, lowering, at)), ok(base));
+
+/** An operator's shared expressions, computed in layers over its input, which it reads row by row. */
+const sharedUnder = (input: Block, roots: readonly Root[], lowering: Lowering, at: RelationName): Result<Layered, LowerIssue> =>
+  andThen(roots.length === 0 ? ok(UNSHARED) : planOf(roots, 'rows', new Set(input.named.keys()), lowering), (plan) => layered({ block: input, hoisted: new Map() }, plan, rowsResolve, lowering, at));
+
+const conjoined = (block: Block, predicate: ParsedExpression): Block => {
+  switch (block.grouping.grouped) {
+    case 'no':
+      return { ...block, where: [...block.where, predicate] };
+    case 'yes':
+      return { ...block, having: [...block.having, predicate] };
+  }
+};
+
+/** A filter reads its predicate only on the rows the WHERE or HAVING it joins has not already rejected, so every read in it is guarded. */
+const filtered = (input: Block, predicate: Atom, at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
+  andThen(sharedUnder(input, [{ atom: predicate, guarded: true }], lowering, at), (shared) => {
+    const reading: Lowering = { ...lowering, hoisted: shared.hoisted };
+    return andThen(
+      writtenOver(open(shared.block), (over) => map(atomWritten(predicate, rowsResolve(over), reading), (written) => ({ value: written.expression, written: [written] })), readsNone),
+      ({ block, value }) => restricted(conjoined(block, value), input, at),
+    );
+  });
+
 const projected = (input: Block, items: readonly NamedAtom[], at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
-  andThen(writtenOver(open(input), (over) => itemsAttempt(items, rowsResolve(over), lowering), readsOnce), ({ block, value }) =>
-    map(nonEmpty(value, at), (outputs): Block => ({ ...block, items: outputs })),
+  andThen(
+    sharedUnder(
+      input,
+      items.map((named) => everyRow(named.value)),
+      lowering,
+      at,
+    ),
+    (shared) => {
+      const reading: Lowering = { ...lowering, hoisted: shared.hoisted };
+      return andThen(
+        writtenOver(
+          open(shared.block),
+          (over) =>
+            itemsAttempt(
+              items.map((named) => sourceOf(named, reading)),
+              rowsResolve(over),
+            ),
+          readsOnce,
+        ),
+        ({ block, value }) => map(nonEmpty(value, at), (outputs) => withItems(block, outputs)),
+      );
+    },
   );
 
 const keyWritten = (named: NamedAtom, resolve: Resolve, lowering: Lowering): Result<WrittenKey, LowerIssue> => map(atomWritten(named.value, resolve, lowering), (written) => ({ name: named.name, written }));
@@ -542,9 +1055,9 @@ interface Grouped {
   readonly items: readonly Item[];
 }
 
-const groupAttempt = (over: Block, keys: readonly NamedAtom[], items: readonly NamedAtom[], lowering: Lowering): Result<Attempt<Grouped>, LowerIssue> =>
+const groupAttempt = (over: Block, keys: readonly NamedAtom[], items: readonly Source[], lowering: Lowering): Result<Attempt<Grouped>, LowerIssue> =>
   andThen(all(keys.map((key) => keyWritten(key, rowsResolve(over), lowering))), (written) =>
-    map(itemsAttempt(items, groupResolve(over, written), lowering), (outputs) => ({
+    map(itemsAttempt(items, groupResolve(over, written)), (outputs) => ({
       value: { keys: written, items: outputs.value },
       written: [...written.map((key) => key.written), ...outputs.written],
     })),
@@ -562,10 +1075,69 @@ const groupable = (key: WrittenKey): boolean => {
   }
 };
 
-const grouped = (input: Block, keys: readonly NamedAtom[], items: readonly NamedAtom[], at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
+/** GROUP BY over a block: fused into it where it is open and ungrouped and nothing is computed twice, over it as a subquery otherwise. */
+const groupedOver = (input: Block, keys: readonly NamedAtom[], items: readonly Source[], at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
   andThen(
     writtenOver(ungrouped(input), (over) => groupAttempt(over, keys, items, lowering), (attempt) => readsOnce(attempt) && attempt.value.keys.every(groupable)),
-    ({ block, value }) => map(nonEmpty(value.items, at), (outputs): Block => ({ ...block, grouping: { grouped: 'yes', keys: value.keys.map((key) => key.written.expression) }, items: outputs })),
+    ({ block, value }) => map(nonEmpty(value.items, at), (outputs): Block => withItems({ ...block, grouping: { grouped: 'yes', keys: value.keys.map((key) => key.written.expression) } }, outputs)),
+  );
+
+/** What an aggregate reads, evaluated on every row below its grouping. */
+const argumentRoots = (leaf: Leaf): readonly Root[] => operandsOf(leaf.binding.operation).map((operand) => everyRow(operand.atom));
+
+/** The SELECT of a grouping whose items share an expression: each key, and each aggregate the items read, as columns. */
+const leavesOf = (keys: readonly NamedAtom[], groups: Plan, lowering: Lowering): readonly Source[] => [
+  ...keys.map((key): Source => ({ name: key.name, write: (resolve) => resolve.key(key.name) })),
+  ...groups.aggregates.map((leaf): Source => ({ name: leaf.column, write: (resolve) => operationWritten(leaf.binding.operation, resolve, lowering) })),
+];
+
+/** A grouping's items as a projection over its keys and aggregates, which shares what they share like any other. */
+const projectedOverGroups = (leaves: Block, items: readonly NamedAtom[], groups: Plan, at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
+  andThen(
+    layered({ block: leaves, hoisted: new Map(groups.aggregates.map((leaf): readonly [ExpressionName, string] => [leaf.binding.name, leaf.column])) }, groups, leafResolve, lowering, at),
+    (shared) => {
+      const reading: Lowering = { ...lowering, hoisted: shared.hoisted };
+      return andThen(
+        writtenOver(
+          open(shared.block),
+          (over) =>
+            itemsAttempt(
+              items.map((named) => sourceOf(named, reading)),
+              leafResolve(over),
+            ),
+          readsOnce,
+        ),
+        ({ block, value }) => map(nonEmpty(value, at), (outputs) => withItems(block, outputs)),
+      );
+    },
+  );
+
+/**
+ * A grouping shares what its keys and its aggregates' arguments read twice in layers under it, on the rows. Where its
+ * items share an expression of its groups, it groups into a SELECT of its keys and aggregates, and its items are a
+ * projection above that.
+ */
+const grouped = (input: Block, keys: readonly NamedAtom[], items: readonly NamedAtom[], at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
+  andThen(
+    planOf(
+      items.map((named) => everyRow(named.value)),
+      'groups',
+      new Set(keys.map((key) => key.name)),
+      lowering,
+    ),
+    (groups) =>
+      andThen(sharedUnder(input, [...keys.map((key) => everyRow(key.value)), ...groups.aggregates.flatMap(argumentRoots)], lowering, at), (rows) => {
+        const reading: Lowering = { ...lowering, hoisted: rows.hoisted };
+        return groups.hoisted.length === 0
+          ? groupedOver(
+              rows.block,
+              keys,
+              items.map((named) => sourceOf(named, reading)),
+              at,
+              reading,
+            )
+          : andThen(groupedOver(rows.block, keys, leavesOf(keys, groups, reading), at, reading), (leaves) => projectedOverGroups(leaves, items, groups, at, lowering));
+      }),
   );
 
 const DIRECTIONS = { ASC: 'ASCENDING', DESC: 'DESCENDING' } as const;
@@ -580,6 +1152,19 @@ const orderKeyWritten = (block: Block, key: OrderAtom, lowering: Lowering): Resu
     case 'param':
     case 'expression':
       return atomWritten(atom, rowsResolve(block), lowering);
+  }
+};
+
+/** What an order key reads: nothing for a column, which the key names by its alias. */
+const orderRoots = (key: OrderAtom): readonly Root[] => {
+  const atom = key.value;
+  switch (atom.atom) {
+    case 'column':
+      return [];
+    case 'key':
+    case 'param':
+    case 'expression':
+      return [everyRow(atom)];
   }
 };
 
@@ -599,10 +1184,13 @@ const limitOf = (count: Limit, lowering: Lowering): Result<Nullable<ParsedExpres
 };
 
 /** ORDER BY and LIMIT, which close a block. */
-const closedBy = (input: Block, keys: readonly OrderAtom[], count: Limit, lowering: Lowering): Result<Block, LowerIssue> =>
-  andThen(writtenOver(open(input), (over) => ordersAttempt(over, keys, lowering), readsNone), ({ block, value }) =>
-    map(limitOf(count, lowering), (limit): Block => ({ ...block, closing: { closed: 'yes', orders: value, limit } })),
-  );
+const closedBy = (input: Block, keys: readonly OrderAtom[], count: Limit, at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
+  andThen(sharedUnder(input, keys.flatMap(orderRoots), lowering, at), (shared) => {
+    const reading: Lowering = { ...lowering, hoisted: shared.hoisted };
+    return andThen(writtenOver(open(shared.block), (over) => ordersAttempt(over, keys, reading), readsNone), ({ block, value }) =>
+      andThen(limitOf(count, lowering), (limit) => restricted({ ...block, closing: { closed: 'yes', orders: value, limit } }, input, at)),
+    );
+  });
 
 /** The raw sources' placeholder names, each the name of the binding that reads it. */
 const rawName = (binding: RelationName): string => `${binding}_raw`;
@@ -649,13 +1237,13 @@ const blockOf = (binding: RelationBinding, forms: Forms, lowering: Lowering): Re
     case 'source':
       return map(nonEmpty(binding.columns.map((column) => column.name), binding.name), (names) => readThrough(originTable(operation.source.origin, binding.name), names));
     case 'where':
-      return andThen(inputOf(forms, operation.from), (input) => filtered(input, operation.predicate, lowering));
+      return andThen(inputOf(forms, operation.from), (input) => filtered(input, operation.predicate, binding.name, lowering));
     case 'select':
       return andThen(inputOf(forms, operation.from), (input) => projected(input, operation.items, binding.name, lowering));
     case 'group':
       return andThen(inputOf(forms, operation.from), (input) => grouped(input, operation.keys, operation.items, binding.name, lowering));
     case 'first-rows':
-      return andThen(inputOf(forms, operation.from), (input) => closedBy(input, itemsOf(operation.keys), operation.count, lowering));
+      return andThen(inputOf(forms, operation.from), (input) => closedBy(input, itemsOf(operation.keys), operation.count, binding.name, lowering));
   }
 };
 
@@ -718,7 +1306,7 @@ const bodyBlock = (program: Program, forms: Forms, lowering: Lowering): Result<B
     case 'rows':
       return inputOf(forms, body.relation);
     case 'ordered':
-      return andThen(inputOf(forms, body.relation), (input) => closedBy(input, itemsOf(body.keys), body.count, lowering));
+      return andThen(inputOf(forms, body.relation), (input) => closedBy(input, itemsOf(body.keys), body.count, body.relation, lowering));
   }
 };
 
@@ -809,7 +1397,12 @@ const rawSourcesOf = (program: Program): ReadonlyMap<string, UnverifiedSql> =>
 
 /** A verified program, as DuckDB's tree: shared relations as WITH entries, everything else fused into as few SELECTs as it can be. */
 export const lower = (program: Program): Result<Lowered, LowerIssue> => {
-  const lowering: Lowering = { expressions: new Map(program.expressions.map((binding) => [binding.name, binding])), identifiers: identifiersOf(program) };
+  const lowering: Lowering = {
+    expressions: new Map(program.expressions.map((binding) => [binding.name, binding])),
+    identifiers: identifiersOf(program),
+    readers: readersOf(program),
+    hoisted: new Map(),
+  };
   const forms = formsOf(program, lowering);
   return andThen(entriesOf(program, forms), (entries) =>
     map(bodyBlock(program, forms, lowering), (block) => ({

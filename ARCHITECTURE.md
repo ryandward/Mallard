@@ -120,6 +120,15 @@ their tests:
   (`OrderBinder::TryGetProjectionReference`); so does a name qualified by a table called `alias`.
 - `GROUP BY ()` is one empty grouping set, and returns one row even when there are no rows. Without it, a SELECT
   is an aggregate only while its select list or HAVING holds one.
+- A projection evaluates every operand of AND and OR on every row, but a filter short-circuits them in an order
+  its `AdaptiveFilter` changes as it runs (`execute_conjunction.cpp`). COALESCE evaluates an operand only on the
+  rows the operands before it left NULL.
+- DuckDB's own common-subexpression optimizer does not respect a COALESCE guard. It treats AND, OR and CASE as
+  short-circuiting (`cse_optimizer.cpp`), but not COALESCE, so an expression written twice in one projection is
+  hoisted out of COALESCE and evaluated on every row: `SELECT COALESCE(a, CAST(s AS INTEGER)) AS p FROM t`
+  returns rows, and the same with a second copy of the cast raises a Conversion Error on a row where `a` is not
+  NULL. Mallard's lowering never hoists out of a guard itself; a query that writes such an expression twice
+  raises in DuckDB, and the effect it raises is one the query declares.
 
 **Why resolution is a rule, not a table.** Enumerating every argument tuple the implicit casts allow is
 5,263,449 engine probes, about 43 minutes at half a millisecond each; eight high-arity functions account for
@@ -245,12 +254,21 @@ section 5 after it.
    A volatile, side-effecting or nondeterministic one is MATERIALIZED. That is required, not tuning: DuckDB 2.0
    inlines a CTE read once, and may inline one read several times when it is cheap or read under a LIMIT
    (`src/optimizer/cte_inlining.cpp`), which would evaluate it twice.
-6. **Expression sharing.** A shared non-trivial expression is hoisted into the projection of the block below its
-   consumers only when it is pure and total (no probed effects). Hoisting evaluates it on every row, and an
-   expression guarded by a CASE branch (or by a later `coalesce` argument) must not run where its guard fails.
-   A pure expression that can fail stays at each use; being pure, its copies agree. A volatile or
-   side-effecting expression shared by identity is hoisted only when none of its uses is guarded. Shared across
-   a guard, it is a named compile issue, because one evaluation and the guard cannot both hold.
+6. **Expression sharing.** A non-trivial expression read twice is hoisted into the projection of a block below
+   its readers, as a hidden column they read by name and their output leaves out; one read twice by another
+   hoisted expression goes one block further down, and a hidden column is carried up only as far as its last
+   reader, so the text stays linear however deep the sharing goes. Hoisting evaluates the expression on every
+   row, and one guarded by a CASE branch, by a later `coalesce` argument, or by a filter (DuckDB evaluates WHERE
+   and HAVING conjuncts in an adaptive, short-circuiting order) must not run where its guard fails. So a pure
+   expression is hoisted when it is total (no probed effects), or when one of its reads already runs on every
+   row, which evaluates it there anyway; one that can fail and is read only behind guards stays at each read,
+   and being pure, its copies agree. A volatile or side-effecting expression shared by identity is hoisted only
+   when none of its reads is guarded; shared across a guard, it is a named compile issue, because one
+   evaluation and the guard cannot both hold. A grouping whose items share an expression of its keys and
+   aggregates becomes a block computing the keys and aggregates, with a projection above it that shares like any
+   other. (Amended in Step 3. The rule kept every pure expression that can fail at each use, which left the text
+   exponential for a chain of integer expressions that each read the one before twice; and it did not name
+   filters as guards.)
 
 **The block algebra.** A SELECT block's clauses run in a fixed order: FROM, WHERE, GROUP BY, HAVING, WINDOW,
 QUALIFY, SELECT, DISTINCT, ORDER BY, LIMIT. An operator applied to a block fuses into it only where that order
@@ -280,7 +298,8 @@ fused into it later keeps.
 - every WITH entry is read at least twice;
 - every MATERIALIZED entry is volatile, side-effecting or nondeterministic;
 - no two adjacent blocks would fuse under the algebra;
-- no pure non-trivial expression is computed twice in one block;
+- no pure non-trivial expression is computed twice in one block, except one that can fail and is read only
+  behind guards;
 - the text parses, under `json_serialize_sql(sql, skip_default := true)`, to exactly the AST Mallard built,
   `named_param_map` compared as a set: DuckDB writes it in hash order (`SELECT ?, ?` writes "2" before "1").
 

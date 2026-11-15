@@ -7,7 +7,7 @@
  * whatever order the engine adds in. The first rows of an order are ordered by all three columns, so tied
  * rows are equal rows, and which of them are kept cannot change the result.
  */
-import { add, double, gt, isNotNull, multiply, subtract, tryCast } from '../../src/ast/ops.ts';
+import { add, coalesce, double, gt, isNotNull, multiply, subtract, tryCast } from '../../src/ast/ops.ts';
 import { ascending, descending, groupBy, limit, orderBy, select, table, unordered, where, type Columns, type Readable, type RowProjection } from '../../src/ast/relation.ts';
 import type { Effect } from '../../src/types/axes.ts';
 import { column, type ScalarColumnType } from '../../src/types/column.ts';
@@ -61,17 +61,28 @@ const constantOf = (seed: number): ScalarExpr<'DOUBLE', 'not-null', 'const', nev
   }
 };
 
-/** A value computed from a row: a column, or two columns or a column and a constant combined. */
+/**
+ * A value computed from a row: a column, or two columns or a column and a constant combined; or a sum read twice by
+ * the one expression that holds it, once where every row evaluates it and once behind a COALESCE guard.
+ */
 const valueOf = <O>(c: Columns<Uniform, O>, seed: number): ScalarExpr<'DOUBLE', 'nullable', 'row', O, never> => {
   const first = nextSeed(seed);
   const second = nextSeed(first);
-  switch (choose(seed, 4)) {
+  switch (choose(seed, 6)) {
     case 0:
       return c(nameOf(first));
     case 1:
       return add(c(nameOf(first)), c(nameOf(second)));
     case 2:
       return subtract(c(nameOf(first)), c(nameOf(second)));
+    case 3: {
+      const sum = add(c(nameOf(first)), c(nameOf(second)));
+      return multiply(sum, sum);
+    }
+    case 4: {
+      const difference = subtract(c(nameOf(first)), c(nameOf(second)));
+      return coalesce(c(nameOf(nextSeed(second))), add(difference, difference));
+    }
     default:
       return multiply(c(nameOf(first)), constantOf(second));
   }
@@ -108,16 +119,28 @@ const itemsOf = <O>(c: Columns<Uniform, O>, seed: number): RowProjection<Uniform
 
 const projected = (relation: Uniformly, seed: number): Uniformly => select(relation, (c) => itemsOf(c, seed));
 
-/** A grouping by one column, or by none: one group of every row, which is one row even when there are no rows. */
+/**
+ * A grouping by one column, or by none: one group of every row, which is one row even when there are no rows; or by
+ * one column, with items that share an expression of their aggregates.
+ */
 const grouped = (relation: Uniformly, seed: number): Uniformly => {
   const second = nextSeed(seed);
   const third = nextSeed(second);
-  switch (choose(nextSeed(third), 3)) {
+  switch (choose(nextSeed(third), 4)) {
     case 0:
       return groupBy(
         relation,
         () => ({}),
         (g) => ({ a: g.sum(g.rows(nameOf(seed))), b: g.sum(g.rows(nameOf(second))), c: g.max(g.rows(nameOf(third))) }),
+      );
+    case 1:
+      return groupBy(
+        relation,
+        (c) => ({ a: c(nameOf(seed)) }),
+        (g) => {
+          const spread = subtract(g.max(g.rows(nameOf(second))), g.sum(g.rows(nameOf(third))));
+          return { a: g.key('a'), b: spread, c: multiply(spread, spread) };
+        },
       );
     default:
       return groupBy(
