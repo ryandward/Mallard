@@ -1,0 +1,178 @@
+/**
+ * Random queries for the differential test: chains of filters, projections, groupings and first rows over a
+ * table whose every column, and every relation built from it, is a nullable DOUBLE named `a`, `b` or `c`. One
+ * schema throughout lets a seeded generator choose any operator at any step and stay typed.
+ *
+ * The values are small integers and halves, which binary floating point holds exactly, so a sum is the same
+ * whatever order the engine adds in. The first rows of an order are ordered by all three columns, so tied
+ * rows are equal rows, and which of them are kept cannot change the result.
+ */
+import { add, double, gt, isNotNull, multiply, subtract } from '../../src/ast/ops.ts';
+import { ascending, descending, groupBy, limit, orderBy, select, table, unordered, where, type Columns, type Readable } from '../../src/ast/relation.ts';
+import type { Effect } from '../../src/types/axes.ts';
+import { column, type ScalarColumnType } from '../../src/types/column.ts';
+import type { ScalarExpr } from '../../src/ast/ops.ts';
+
+type Value = ScalarColumnType<'DOUBLE', 'nullable'>;
+
+/** A type, not an interface: only a type's literal keys meet a schema's index signature. */
+export type Uniform = {
+  readonly a: Value;
+  readonly b: Value;
+  readonly c: Value;
+};
+
+export const UNIFORM_TABLE = 'main.uniform';
+
+export const UNIFORM = table<Uniform>({ first: 'main', rest: ['uniform'] }, { a: column('DOUBLE', 'nullable'), b: column('DOUBLE', 'nullable'), c: column('DOUBLE', 'nullable') });
+
+/** A relation of the uniform schema. */
+export type Uniformly = Readable<Uniform, never, Effect>;
+
+/** The next seed, by the constants of the C standard's example generator. */
+export const nextSeed = (seed: number): number => (seed * 1103515245 + 12345) % 2 ** 31;
+
+/** A choice among `count`, from a seed's high bits. */
+const choose = (seed: number, count: number): number => Math.floor(seed / 65536) % count;
+
+type Name = 'a' | 'b' | 'c';
+
+const nameOf = (seed: number): Name => {
+  switch (choose(seed, 3)) {
+    case 0:
+      return 'a';
+    case 1:
+      return 'b';
+    default:
+      return 'c';
+  }
+};
+
+const constantOf = (seed: number): ScalarExpr<'DOUBLE', 'not-null', 'const', never, never> => {
+  switch (choose(seed, 4)) {
+    case 0:
+      return double(0);
+    case 1:
+      return double(0.5);
+    case 2:
+      return double(-1);
+    default:
+      return double(2);
+  }
+};
+
+/** A value computed from a row: a column, or two columns or a column and a constant combined. */
+const valueOf = <O>(c: Columns<Uniform, O>, seed: number): ScalarExpr<'DOUBLE', 'nullable', 'row', O, never> => {
+  const first = nextSeed(seed);
+  const second = nextSeed(first);
+  switch (choose(seed, 4)) {
+    case 0:
+      return c(nameOf(first));
+    case 1:
+      return add(c(nameOf(first)), c(nameOf(second)));
+    case 2:
+      return subtract(c(nameOf(first)), c(nameOf(second)));
+    default:
+      return multiply(c(nameOf(first)), constantOf(second));
+  }
+};
+
+const filtered = (relation: Uniformly, seed: number): Uniformly =>
+  where(relation, (c) => {
+    const first = nextSeed(seed);
+    switch (choose(seed, 3)) {
+      case 0:
+        return isNotNull(c(nameOf(first)));
+      case 1:
+        return gt(c(nameOf(first)), c(nameOf(nextSeed(first))));
+      default:
+        return gt(valueOf(c, first), constantOf(nextSeed(first)));
+    }
+  });
+
+const projected = (relation: Uniformly, seed: number): Uniformly =>
+  select(relation, (c) => {
+    const second = nextSeed(seed);
+    return { a: valueOf(c, seed), b: valueOf(c, second), c: valueOf(c, nextSeed(second)) };
+  });
+
+const grouped = (relation: Uniformly, seed: number): Uniformly =>
+  groupBy(
+    relation,
+    (c) => ({ a: c(nameOf(seed)) }),
+    (g) => {
+      const second = nextSeed(seed);
+      return { a: g.key('a'), b: g.sum(g.rows(nameOf(second))), c: g.max(g.rows(nameOf(nextSeed(second)))) };
+    },
+  );
+
+/** The first rows of an order by every column; a count no limit accepts leaves the relation as it is. */
+const firstRows = (relation: Uniformly, seed: number): Uniformly => {
+  const ordered = orderBy(relation, (c) => ({ first: ascending(c('a'), 'nulls-last'), rest: [descending(c('b'), 'nulls-first'), ascending(c('c'), 'nulls-last')] }));
+  const limited = limit(ordered, BigInt(choose(seed, 6)));
+  switch (limited.result) {
+    case 'ok':
+      return unordered(limited.value);
+    case 'failed':
+      return relation;
+  }
+};
+
+const stepOf = (relation: Uniformly, seed: number): Uniformly => {
+  const next = nextSeed(seed);
+  switch (choose(seed, 4)) {
+    case 0:
+      return filtered(relation, next);
+    case 1:
+      return projected(relation, next);
+    case 2:
+      return grouped(relation, next);
+    default:
+      return firstRows(relation, next);
+  }
+};
+
+/** A random chain of one to six operators over the uniform table, the same for the same seed. */
+export const uniformQuery = (seed: number): Uniformly => {
+  const mixed = nextSeed(nextSeed(seed));
+  const length = 1 + choose(mixed, 6);
+  return Array.from({ length }, () => 'step' as const).reduce<{ readonly relation: Uniformly; readonly seed: number }>(
+    (built) => ({ relation: stepOf(built.relation, built.seed), seed: nextSeed(nextSeed(built.seed)) }),
+    { relation: UNIFORM, seed: nextSeed(mixed) },
+  ).relation;
+};
+
+/** The uniform table's rows, as SQL: values from a small set of integers, halves and NULLs. */
+export const uniformRows = (seed: number, count: number): string => {
+  const valueText = (pick: number): string => {
+    switch (choose(pick, 8)) {
+      case 0:
+        return 'NULL';
+      case 1:
+        return '-2';
+      case 2:
+        return '-1';
+      case 3:
+        return '0';
+      case 4:
+        return '0.5';
+      case 5:
+        return '1';
+      case 6:
+        return '1.5';
+      default:
+        return '2';
+    }
+  };
+  return Array.from({ length: count }, () => 'row' as const)
+    .reduce<{ readonly rows: readonly string[]; readonly seed: number }>(
+      (built) => {
+        const a = nextSeed(built.seed);
+        const b = nextSeed(a);
+        const c = nextSeed(b);
+        return { rows: [...built.rows, `(${valueText(a)}, ${valueText(b)}, ${valueText(c)})`], seed: c };
+      },
+      { rows: [], seed },
+    )
+    .rows.join(', ');
+};
