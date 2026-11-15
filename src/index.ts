@@ -68,7 +68,7 @@ export {
 export type { BindIssue } from './emit/param.ts';
 export { render, type Rendered } from './emit/doc.ts';
 
-export { compile, type CompileIssue, type Compiled } from './anf/compile.ts';
+export { compile, type CompileIssue, type Compiled } from './ir/compile.ts';
 
 export { describe, expect, type Described, type DescribedColumn, type DescribeIssue, type ExpectIssue } from './node/describe.ts';
 export { run, type ColumnIssue, type ContractIssue, type Ran } from './node/run.ts';

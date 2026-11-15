@@ -2,10 +2,9 @@
  * What compiling and running a query came to, as plain data a test compares whole.
  */
 import type { DuckDBConnection } from '@duckdb/node-api';
-import { compile } from '../../src/anf/compile.ts';
 import type { Schema } from '../../src/ast/expr.ts';
 import type { Order, Query } from '../../src/ast/relation.ts';
-import { render } from '../../src/emit/doc.ts';
+import { compile } from '../../src/ir/compile.ts';
 import { run, type ResultSet } from '../../src/node/run.ts';
 import type { Effect } from '../../src/types/axes.ts';
 import { itemsOf } from '../../src/types/result.ts';
@@ -39,15 +38,13 @@ export const outcomeOf = async <R extends Schema, O extends Order, E extends Eff
   }
 };
 
-/** The SQL a query compiles to and the value bound to each `?` in it, in the order the text writes them, or its compile issues. */
+/** The SQL a query compiles to and the value bound to each `$n` in it, n-th, or its compile issues. */
 export const sqlOf = <R extends Schema, O extends Order, E extends Effect>(query: Query<R, never, O, E>): unknown => {
   const compiled = compile(query);
   switch (compiled.result) {
     case 'failed':
       return { compiled: 'failed', issues: itemsOf(compiled.issues) };
-    case 'ok': {
-      const rendered = render(compiled.value.statement);
-      return { sql: rendered.sql, values: rendered.params.map((bound) => bound.value) };
-    }
+    case 'ok':
+      return { sql: compiled.value.sql, values: compiled.value.params.map((bound) => bound.value) };
   }
 };

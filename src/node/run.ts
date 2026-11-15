@@ -27,10 +27,10 @@ import {
   type DuckDBType,
   type DuckDBValue,
 } from '@duckdb/node-api';
-import type { Compiled } from '../anf/compile.ts';
 import type { Holder, Output, Schema } from '../ast/expr.ts';
-import { render, type Rendered } from '../emit/doc.ts';
+import type { Rendered } from '../emit/doc.ts';
 import type { Param, ParamKind } from '../emit/param.ts';
+import type { Compiled } from '../ir/compile.ts';
 import type { Effect } from '../types/axes.ts';
 import type { AnyColumnType } from '../types/column.ts';
 import { reportedForm, typeKey } from '../types/duck_type.ts';
@@ -201,7 +201,7 @@ const declaration = <E extends Effect>(effects: readonly E[], effect: Effect): D
 
 /** Runs a compiled query and reads its result, or the declared effect that failed it. */
 export const run = async <R extends Schema, E extends Effect>(connection: DuckDBConnection, compiled: Compiled<R, E>): Promise<Ran<R, E>> => {
-  const executed = await execute(connection, render(compiled.statement));
+  const executed = await execute(connection, compiled);
   switch (executed.executed) {
     case 'ok':
       return resultOf(compiled, executed.reader);

@@ -25,7 +25,7 @@ const query = orderBy(
   (c) => ({ first: ascending(c('id'), 'nulls-last'), rest: [] }),
 );
 
-const compiled = compile(query); // the SQL, with ? parameters, and the result's contract
+const compiled = compile(query); // the SQL, with $n parameters, and the result's contract
 ```
 
 `c('region')` is typed by the table's declaration. `multiply` accepts only the operand kinds DuckDB multiplies,
@@ -60,19 +60,19 @@ A query is a DAG of immutable nodes, shared by identity. It is reified into A-no
 relation and per expression that is not an atom, each with its use count, purity, determinism, effects and
 type. A verifier checks the laws the types state, and each binding's claims, after every step. Passes rewrite
 the IR (dead bindings, common subexpressions, inlining, block fusion, sharing), and the result is lowered into
-DuckDB's own parse tree and printed. Today's lowering, which binds every operator in a WITH entry of its own,
-stays as the reference the new pipeline is tested against, on random queries over random tables.
+DuckDB's own parse tree and printed. `compile` runs that pipeline. The old lowering, which binds every operator
+in a WITH entry of its own, stays for now as the reference the pipeline is tested against, on random queries
+over random tables.
 
 ## Status
 
-- Done: the generators and their drift tests; the IR, reification and the verifier; the printer; and the
-  lowering, which fuses operators into as few SELECTs as SQL allows, computes an expression read twice once, and
-  writes text linear in the query however deep its sharing goes. It returns the same rows as today's lowering
-  on 1,000 random queries.
-- Next: the normal-form check, then `compile` and `run` moved onto the new pipeline; then the front-end laws, a
-  generator for a database's catalog, and windows and joins from the generated tables.
-
-`compile` still uses the reference lowering in `src/anf/compile.ts`.
+- Done: the generators and their drift tests; the IR, reification and the verifier; the printer; the lowering,
+  which fuses operators into as few SELECTs as SQL allows, computes an expression read twice once, and writes
+  text linear in the query however deep its sharing goes; and `compile` and `run` on that pipeline, which return
+  the same rows as the old lowering on 1,000 random queries.
+- Next: the old lowering retired, with an evaluator of queries over rows as the tests' reference; reification
+  linear in width; the normal-form check; then the front-end laws, a generator for a database's catalog, and
+  windows and joins from the generated tables.
 
 ## Working on it
 

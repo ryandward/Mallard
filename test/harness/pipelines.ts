@@ -1,14 +1,14 @@
 /**
- * One query by both pipelines: today's lowering (`src/anf/compile.ts`), which is the reference, and the IR pipeline
- * (`src/ir/emit.ts`). What each came to is its rows, in the order the query promises or sorted where it promises
- * none; the failure it raised; or why it wrote no SQL.
+ * One query by both pipelines: the old lowering (`src/anf/compile.ts`), which is the reference, and `compile`, the
+ * IR pipeline. What each came to is its rows, in the order the query promises or sorted where it promises none;
+ * the failure it raised; or why it wrote no SQL.
  */
 import type { DuckDBConnection } from '@duckdb/node-api';
-import { compile } from '../../src/anf/compile.ts';
+import { compile as referenceCompile } from '../../src/anf/compile.ts';
 import type { Schema } from '../../src/ast/expr.ts';
 import type { Order, Query } from '../../src/ast/relation.ts';
 import { render, type Rendered } from '../../src/emit/doc.ts';
-import { emit } from '../../src/ir/emit.ts';
+import { compile } from '../../src/ir/compile.ts';
 import { execute } from '../../src/node/run.ts';
 import type { Effect } from '../../src/types/axes.ts';
 
@@ -49,8 +49,8 @@ export interface Compared {
 }
 
 export const compared = async <S extends Schema, O extends Order, E extends Effect>(connection: DuckDBConnection, query: Query<S, never, O, E>): Promise<Compared> => {
-  const reference = compile(query);
-  const ir = emit(query);
+  const reference = referenceCompile(query);
+  const ir = compile(query);
   return {
     reference: reference.result === 'ok' ? await ranOf(connection, render(reference.value.statement), query.order) : { ran: 'refused', issues: JSON.stringify(reference.issues) },
     ir: ir.result === 'ok' ? await ranOf(connection, ir.value, query.order) : { ran: 'refused', issues: JSON.stringify(ir.issues) },

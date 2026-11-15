@@ -73,10 +73,8 @@ describe('a query', () => {
       [
         {
           sql:
-            'WITH "r0" AS (SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x" FROM "main"."observations" AS "t"), ' +
-            '"r1" AS (SELECT * FROM "r0" AS "t" WHERE "t"."region" IS NOT NULL), ' +
-            '"r2" AS (SELECT "t"."region" AS "region", count(*) AS "n", avg("t"."x") AS "mean" FROM "r1" AS "t" GROUP BY "t"."region") ' +
-            'SELECT * FROM "r2" AS "t" ORDER BY "t"."n" DESC NULLS LAST, "t"."region" ASC NULLS FIRST LIMIT ?',
+            'SELECT "t"."region" AS "region", "count_star"() AS "n", "avg"("t"."x") AS "mean" FROM "main"."observations" AS "t" WHERE "t"."region" IS NOT NULL ' +
+            'GROUP BY "t"."region" ORDER BY "n" DESC NULLS LAST, "region" ASC NULLS FIRST LIMIT $1',
           values: [2n],
         },
       ],
@@ -95,12 +93,8 @@ describe('a query', () => {
     const outcome = await withObservations((connection) => outcomeOf(connection, query, (result) => ({ id: result.column('id'), quarter: result.column('quarter') })));
     expect([sqlOf(query), outcome]).toEqual([
       {
-        sql:
-          'WITH "r0" AS (SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x" FROM "main"."observations" AS "t"), ' +
-          '"r1" AS (SELECT * FROM "r0" AS "t" WHERE "t"."x" > ?), ' +
-          '"r2" AS MATERIALIZED (SELECT * FROM "r1"), ' +
-          '"r3" AS (SELECT "t"."id" AS "id", "t"."x" / ? AS "quarter" FROM "r2" AS "t") SELECT * FROM "r3"',
-        values: [2, 4],
+        sql: 'SELECT "t"."id" AS "id", "t"."x" / $1 AS "quarter" FROM "main"."observations" AS "t" WHERE "t"."x" > $2',
+        values: [4, 2],
       },
       { ran: 'ok', rows: 2, columns: { id: { result: 'ok', value: [2, 4] }, quarter: { result: 'ok', value: [0.625, 1] } } },
     ]);
@@ -124,7 +118,7 @@ describe('a query', () => {
     expect(outcome).toEqual({ ran: 'ok', rows: 5, columns: { id: { result: 'ok', value: [1, 2, 3, 4, 2147483647] } } });
   });
 
-  it('refuses a CTE handle read outside its CTE, even under another CTE of the same symbol', async () => {
+  it('reads a CTE handle carried out of its CTE as the relation it defines, which the types refuse to compile', async () => {
     const shared = Symbol('shared');
     const escaped = Promise.withResolvers<Relation<{ readonly id: ScalarColumnType<'INTEGER', 'not-null'> }, typeof shared>>();
     const first = letCte(
@@ -138,12 +132,11 @@ describe('a query', () => {
     );
     const leaked = await escaped.promise;
     const second = letCte(shared, select(observations, (c) => ({ id: c('id') })), () => select(leaked, (c) => ({ id: c('id') })), 'auto');
+    // The handle leaks only through a JavaScript promise, past the types: `select(leaked, ...)` reads a frame whose
+    // definition reads nothing from outside itself, so it is that definition, wherever it is read.
     expect([sqlOf(first), sqlOf(second)]).toEqual([
-      {
-        sql: 'WITH "r0" AS (SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x" FROM "main"."observations" AS "t"), "r1" AS (SELECT "t"."id" AS "id" FROM "r0" AS "t"), "r2" AS (SELECT * FROM "r1"), "r3" AS (SELECT "t"."id" AS "id" FROM "r2" AS "t") SELECT * FROM "r3"',
-        values: [],
-      },
-      { compiled: 'failed', issues: [{ issue: 'free-binder', binder: 'Symbol(shared)' }] },
+      { sql: 'SELECT "t"."id" AS "id" FROM "main"."observations" AS "t"', values: [] },
+      { sql: 'SELECT "t"."id" AS "id" FROM "main"."observations" AS "t"', values: [] },
     ]);
   });
 

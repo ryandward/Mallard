@@ -244,19 +244,19 @@ prints DuckDB's parse tree instead (section 6.2).
 
 ## 6. Compilation to A-normal form
 
-`compile(query)` lowers a query to a sequence of named bindings, one per intermediate relation, then the final
-statement:
+`compile(query)` (`src/ir/compile.ts`) reifies a query into the IR (6.1), verifies it, lowers it into DuckDB's
+parse tree and prints it (6.2):
 
 ```sql
-WITH "r0" AS (SELECT … FROM "main"."cells" AS "t"),
-     "r1" AS (SELECT * FROM "r0" AS "t" WHERE …)
-SELECT * FROM "r1" AS "t" ORDER BY … LIMIT ?
+SELECT "t"."region" AS "region", "count_star"() AS "n" FROM "main"."cells" AS "t"
+WHERE "t"."region" IS NOT NULL GROUP BY "t"."region" ORDER BY "n" DESC NULLS LAST LIMIT $1
 ```
 
-The last step is the statement body, never a CTE, so its order is the result's order. A `letCte` binding
-appears once, where it is bound, with its materialization. Compilation returns the document, the result
-contract (the output columns) and the effects, or every scope issue the validation pass found. This lowering
-is the reference semantics: it binds each node anew wherever it is read, and rewrites nothing.
+It returns the SQL, the value of each `$n` in it, n-th, the result contract (the output columns) and the
+effects; or which part of the pipeline refused the query, with its issues. The statement's own SELECT closes
+with the query's order and limit, so its order is the result's order. A `letCte` frame is the relation it
+defines, bound once, and sharing decides whether it is a WITH entry and whether it is MATERIALIZED (6.2): its
+materialization hint is not read.
 
 ### 6.1 The IR
 

@@ -11,15 +11,16 @@
 import type { DuckDBConnection } from '@duckdb/node-api';
 import { describe, expect, it } from 'vitest';
 import type { Schema } from '../src/ast/expr.ts';
-import { add, and, coalesce, double, gt, integer, isNotNull, lt, multiply, tryCast, type ScalarExpr } from '../src/ast/ops.ts';
+import { add, and, coalesce, double, gt, integer, isNotNull, lt, multiply, tryCast } from '../src/ast/ops.ts';
 import { ascending, descending, groupBy, limit, orderBy, select, table, unordered, where, type Order, type Query, type Readable } from '../src/ast/relation.ts';
-import { emit } from '../src/ir/emit.ts';
+import { compile } from '../src/ir/compile.ts';
 import { atBoundary } from '../src/node/engine_error.ts';
 import type { Effect } from '../src/types/axes.ts';
 import { column, type ScalarColumnType } from '../src/types/column.ts';
 import { andThen, map, ok, type Result } from '../src/types/result.ts';
 import { inOrder, withEngine } from './harness/engine.ts';
 import { compared, type Compared } from './harness/pipelines.ts';
+import { doubling } from './harness/scale.ts';
 
 type Observation = {
   readonly id: ScalarColumnType<'INTEGER', 'not-null'>;
@@ -170,16 +171,13 @@ const doubled = (depth: number): Query<Doubled, never, 'unordered', Effect> =>
   );
 
 /** `y = x + x`, then `y + y`, and so on, `depth` times, each step reading the one before twice: shared by identity, in one expression. */
-const doubling = <O>(start: ScalarExpr<'DOUBLE', 'nullable', 'row', O, never>, depth: number): ScalarExpr<'DOUBLE', 'nullable', 'row', O, never> =>
-  Array.from({ length: depth }, () => 'step' as const).reduce<ScalarExpr<'DOUBLE', 'nullable', 'row', O, never>>((value) => add(value, value), start);
-
 const sharedChain = (depth: number): Query<Doubled, never, 'unordered', Effect> => select(OBSERVATIONS, (c) => ({ x: doubling(c('x'), depth) }));
 
-const sqlOf = (query: Result<AnyQuery, unknown>): Result<string, unknown> => andThen(query, (each) => map(emit(each), (rendered) => rendered.sql));
+const sqlOf = (query: Result<AnyQuery, unknown>): Result<string, unknown> => andThen(query, (each) => map(compile(each), (compiled) => compiled.sql));
 
-const lengthOf = (depth: number): Result<number, unknown> => map(emit(doubled(depth)), (rendered) => rendered.sql.length);
+const lengthOf = (depth: number): Result<number, unknown> => map(compile(doubled(depth)), (compiled) => compiled.sql.length);
 
-const sharedLengthOf = (depth: number): Result<number, unknown> => map(emit(sharedChain(depth)), (rendered) => rendered.sql.length);
+const sharedLengthOf = (depth: number): Result<number, unknown> => map(compile(sharedChain(depth)), (compiled) => compiled.sql.length);
 
 /** Both pipelines on a query, where it was built. */
 const bothOf = async (connection: DuckDBConnection, query: Result<AnyQuery, unknown>): Promise<Result<Compared, unknown>> => {
