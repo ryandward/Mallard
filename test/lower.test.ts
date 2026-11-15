@@ -11,7 +11,7 @@
 import type { DuckDBConnection } from '@duckdb/node-api';
 import { describe, expect, it } from 'vitest';
 import type { Schema } from '../src/ast/expr.ts';
-import { add, and, coalesce, double, gt, integer, isNotNull, lt, multiply, tryCast } from '../src/ast/ops.ts';
+import { add, and, coalesce, double, gt, integer, isNotNull, lt, multiply, tryCast, type ScalarExpr } from '../src/ast/ops.ts';
 import { ascending, descending, groupBy, limit, orderBy, select, table, unordered, where, type Order, type Query, type Readable } from '../src/ast/relation.ts';
 import { compile } from '../src/ir/compile.ts';
 import { atBoundary } from '../src/node/engine_error.ts';
@@ -179,6 +179,15 @@ const lengthOf = (depth: number): Result<number, unknown> => map(compile(doubled
 
 const sharedLengthOf = (depth: number): Result<number, unknown> => map(compile(sharedChain(depth)), (compiled) => compiled.sql.length);
 
+/** `id * id`, then that product times itself, and so on, `depth` times: a chain that can overflow, each step reading the one before twice. */
+const squaring = <O>(start: ScalarExpr<'INTEGER', 'not-null', 'row', O, 'overflow'>, depth: number): ScalarExpr<'INTEGER', 'not-null', 'row', O, 'overflow'> =>
+  Array.from({ length: depth }, () => 'step' as const).reduce<ScalarExpr<'INTEGER', 'not-null', 'row', O, 'overflow'>>((value) => multiply(value, value), start);
+
+/** The observations whose id, squared `depth` times over, is positive: the chain read in a filter. */
+const filteredChain = (depth: number): Result<AnyQuery, unknown> => map(integer(0), (zero) => where(OBSERVATIONS, (c) => gt(squaring(c('id'), depth), zero)));
+
+const filteredLengthOf = (depth: number): Result<number, unknown> => andThen(filteredChain(depth), (query) => map(compile(query), (compiled) => compiled.sql.length));
+
 /** Both pipelines on a query, where it was built. */
 const bothOf = async (connection: DuckDBConnection, query: Result<AnyQuery, unknown>): Promise<Result<Compared, unknown>> => {
   switch (query.result) {
@@ -189,8 +198,17 @@ const bothOf = async (connection: DuckDBConnection, query: Result<AnyQuery, unkn
   }
 };
 
-/** The queries run against today's lowering, which writes a shared expression out at every read: the chain shared by identity only as deep as that text stays small, 4,096 copies of its column. */
-const RUNS: readonly Named[] = [...CASES, { name: 'x = x + x, 30 deep', query: ok(doubled(30)) }, { name: 'y = y + y shared by identity, 12 deep', query: ok(sharedChain(12)) }];
+/**
+ * The queries run against the reference, which writes a shared expression out at every read: the chain shared by
+ * identity only as deep as that text stays small, 4,096 copies of its column; and the integer chain in a filter
+ * three deep, the largest id to the eighth power, which INTEGER still holds.
+ */
+const RUNS: readonly Named[] = [
+  ...CASES,
+  { name: 'x = x + x, 30 deep', query: ok(doubled(30)) },
+  { name: 'y = y + y shared by identity, 12 deep', query: ok(sharedChain(12)) },
+  { name: 'id squared three times over, in a filter', query: filteredChain(3) },
+];
 
 describe('block fusion', () => {
   it('writes the SQL each rule of the block algebra says', () => {
@@ -208,6 +226,13 @@ describe('block fusion', () => {
     // of the relation's three columns and one hidden column, `"t"."e20" + "t"."e20" AS "e21"`, over the one below. A
     // hidden column is carried only up to the layer that reads it, so no layer carries the ones below it.
     const growth = andThen(sharedLengthOf(20), (twenty) => andThen(sharedLengthOf(30), (thirty) => map(sharedLengthOf(40), (forty) => ({ first: thirty - twenty, second: forty - thirty }))));
+    expect(map(growth, (steps) => ({ even: steps.first === steps.second, perStep: steps.first / 10 }))).toEqual(ok({ even: true, perStep: 112 }));
+  });
+
+  it('writes text that grows by the same amount for each step of a chain that can overflow, read in a filter', () => {
+    // A filter guards nothing, so each product is computed once, under the filter, though it can overflow: each step
+    // is a SELECT of the relation's three columns and one hidden column, `"t"."e20" * "t"."e20" AS "e21"`.
+    const growth = andThen(filteredLengthOf(20), (twenty) => andThen(filteredLengthOf(30), (thirty) => map(filteredLengthOf(40), (forty) => ({ first: thirty - twenty, second: forty - thirty }))));
     expect(map(growth, (steps) => ({ even: steps.first === steps.second, perStep: steps.first / 10 }))).toEqual(ok({ even: true, perStep: 112 }));
   });
 

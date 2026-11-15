@@ -12,7 +12,7 @@ import { reify } from '../src/ir/reify.ts';
 import { verify } from '../src/ir/verify.ts';
 import { column, type ScalarColumnType } from '../src/types/column.ts';
 import { map } from '../src/types/result.ts';
-import { doubling, growthOf, growthText, PAN_CANCER_WIDTH, perColumnProgram, QUARTER_WIDTH, sharedChain } from './harness/scale.ts';
+import { doubling } from './harness/scale.ts';
 
 const observations = table(
   { first: 'main', rest: ['observations'] },
@@ -168,16 +168,6 @@ describe('the verifier', () => {
     const started = performance.now();
     const issues = verify(reify(query));
     expect({ issues, fast: performance.now() - started < 500 }).toEqual({ issues: [], fast: true });
-  });
-
-  it('verifies a select of one expression per column in time linear in its width, up to the pan-cancer width', () => {
-    const growth = growthOf(perColumnProgram(QUARTER_WIDTH), perColumnProgram(PAN_CANCER_WIDTH), (program) => verify(program));
-    expect(growth.ratio, growthText(growth, '5,133 columns', '20,532')).toBeLessThanOrEqual(5);
-  });
-
-  it('verifies a chain of shared expressions in time linear in its depth, up to forty', () => {
-    const growth = growthOf(reify(sharedChain(10)), reify(sharedChain(40)), (program) => verify(program));
-    expect(growth.ratio, growthText(growth, 'depth 10', 'depth 40')).toBeLessThanOrEqual(5);
   });
 
   it('finds nothing wrong with a well-formed program', () => {

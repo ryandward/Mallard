@@ -258,17 +258,19 @@ section 5 after it.
    its readers, as a hidden column they read by name and their output leaves out; one read twice by another
    hoisted expression goes one block further down, and a hidden column is carried up only as far as its last
    reader, so the text stays linear however deep the sharing goes. Hoisting evaluates the expression on every
-   row, and one guarded by a CASE branch, by a later `coalesce` argument, or by a filter (DuckDB evaluates WHERE
-   and HAVING conjuncts in an adaptive, short-circuiting order) must not run where its guard fails. So a pure
-   expression is hoisted when it is total (no probed effects), or when one of its reads already runs on every
-   row, which evaluates it there anyway; one that can fail and is read only behind guards stays at each read,
-   and being pure, its copies agree. A volatile or side-effecting expression shared by identity is hoisted only
-   when none of its reads is guarded; shared across a guard, it is a named compile issue, because one
-   evaluation and the guard cannot both hold. A grouping whose items share an expression of its keys and
-   aggregates becomes a block computing the keys and aggregates, with a projection above it that shares like any
-   other. (Amended in Step 3. The rule kept every pure expression that can fail at each use, which left the text
-   exponential for a chain of integer expressions that each read the one before twice; and it did not name
-   filters as guards.)
+   row, and one guarded by a CASE branch or by a later `coalesce` argument must not run where its guard fails. So
+   a pure expression is hoisted when it is total (no probed effects), or when one of its reads already runs on
+   every row, which evaluates it there anyway; one that can fail and is read only behind guards stays at each
+   read, and being pure, its copies agree. A filter is not a guard: what an earlier filter rejected is already
+   gone from the block a hoisted expression is computed in, and DuckDB evaluates the conjuncts of one filter in
+   an order its adaptive filter changes as it runs, so no conjunct is sure to run only where another held. A
+   volatile or side-effecting expression shared by identity is hoisted only when none of its reads is guarded;
+   shared across a guard, it is a named compile issue, because one evaluation and the guard cannot both hold. A
+   grouping whose items share an expression of its keys and aggregates becomes a block computing the keys and
+   aggregates, with a projection above it that shares like any other. (Amended in Step 3. The rule kept every
+   pure expression that can fail at each use, which left the text exponential for a chain of integer
+   expressions that each read the one before twice; and a first amendment counted a filter as a guard, which
+   left that chain exponential in a WHERE.)
 
 **The block algebra.** A SELECT block's clauses run in a fixed order: FROM, WHERE, GROUP BY, HAVING, WINDOW,
 QUALIFY, SELECT, DISTINCT, ORDER BY, LIMIT. An operator applied to a block fuses into it only where that order

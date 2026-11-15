@@ -78,7 +78,8 @@ over random tables.
 
 Node 26 runs the TypeScript directly; `npm install` sets up the rest.
 
-- `npm test`: the unit project, including queries run on an in-memory DuckDB.
+- `npm test`: the unit project, including queries run on an in-memory DuckDB, then the scale project, which
+  holds each pass it times to linear growth, one file at a time (`npm run test:scale` alone).
 - `npm run test:drift`: derives the slow modules again (casts, function effects, overload resolution), about
   four minutes.
 - `npm run test:e2e`: end to end on two CSV files read in place from `~/Downloads`.

@@ -23,9 +23,11 @@
  * computed one SELECT further down, so the text grows linearly however deep the sharing goes. Computing an
  * expression under its readers evaluates it on every row, so it moves only where that changes nothing: where it
  * cannot fail, or where one of its reads already runs on every row. A read behind a COALESCE operand after the
- * first runs only where the operands before it are NULL, and a read in a filter only on the rows DuckDB's adaptive
- * filter has not already rejected (`execute_conjunction.cpp`); an expression that can fail and is read only there
- * stays at each read. A volatile expression read there cannot be both evaluated once and guarded, and is an issue.
+ * first runs only where the operands before it are NULL; an expression that can fail and is read only there stays
+ * at each read, and a volatile one read there cannot be both evaluated once and guarded, and is an issue. A filter
+ * guards nothing: what an earlier filter rejected is gone from the SELECT a shared expression is computed in, and
+ * DuckDB evaluates the conjuncts of one filter in an order its adaptive filter changes as it runs
+ * (`execute_conjunction.cpp`), so no conjunct is sure to run only where another held.
  * A grouping whose items share an expression of its keys and aggregates becomes a SELECT of those keys and
  * aggregates, with a projection above it that shares the expression like any other.
  *
@@ -1012,9 +1014,9 @@ const conjoined = (block: Block, predicate: ParsedExpression): Block => {
   }
 };
 
-/** A filter reads its predicate only on the rows the WHERE or HAVING it joins has not already rejected, so every read in it is guarded. */
+/** A filter's predicate runs on every row of its input: earlier filters have already removed theirs, and its own conjuncts run in no order DuckDB promises. */
 const filtered = (input: Block, predicate: Atom, at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
-  andThen(sharedUnder(input, [{ atom: predicate, guarded: true }], lowering, at), (shared) => {
+  andThen(sharedUnder(input, [everyRow(predicate)], lowering, at), (shared) => {
     const reading: Lowering = { ...lowering, hoisted: shared.hoisted };
     return andThen(
       writtenOver(open(shared.block), (over) => map(atomWritten(predicate, rowsResolve(over), reading), (written) => ({ value: written.expression, written: [written] })), readsNone),

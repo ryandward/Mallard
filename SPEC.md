@@ -302,10 +302,17 @@ the operator reads by name and leaves out of its output; an expression read twic
 is computed one SELECT further down, and a hidden column is carried up only as far as its last reader, so the
 text grows linearly however deep the sharing goes. Moving an expression under its readers evaluates it on every
 row, so it moves only where that changes nothing: where it cannot fail, or where one of its reads already runs on
-every row. A read behind a COALESCE operand after the first, or anywhere in a filter, runs only on some rows; an
+every row. A read behind a COALESCE operand after the first runs only where the operands before it are NULL; an
 expression that can fail and is read only there stays at each read, and a volatile one read there is an issue
-(`shared-across-guard`). A grouping whose items share an expression of its keys and aggregates becomes a SELECT
-of those keys and aggregates, with a projection above it that shares the expression like any other.
+(`shared-across-guard`). A filter guards nothing: what an earlier filter rejected is gone from the SELECT a
+shared expression is computed in, and DuckDB runs the conjuncts of one filter in no order it promises. A
+grouping whose items share an expression of its keys and aggregates becomes a SELECT of those keys and
+aggregates, with a projection above it that shares the expression like any other.
+
+The `test/scale/` suite times a pass at two sizes four times apart and holds it to linear growth: at four times
+the size, at most five times the time. It runs one file at a time, after the unit suite, so that nothing else
+shares the machine while it times. The verifier is timed there on a select of one expression per column, up to
+the pan-cancer width of 20,532 columns, and on a chain of shared expressions, up to forty deep.
 
 `print(statement, sources)` (`src/emit/print.ts`) writes the tree as text DuckDB parses back to the same tree.
 Each parameter is written `$n`, numbered from 1 by where the text first writes it, and `print` lists each
