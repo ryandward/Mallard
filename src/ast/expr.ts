@@ -41,20 +41,24 @@ export type BinaryOperator = '+' | '-' | '*' | '/' | '//' | '%' | '=' | '<>' | '
 
 export type AggregateFunction = 'count' | 'sum' | 'avg' | 'min' | 'max';
 
-/** An expression as the compiler reads it. */
+/**
+ * An expression as the compiler reads it. Its operands are expressions, not bare nodes, so every node of the
+ * tree keeps the facts it was built with (column type, level, owners, effects), and a node read twice is one
+ * object read twice.
+ */
 export type ExprNode =
   | { readonly node: 'column'; readonly scope: Scope; readonly name: string }
-  | { readonly node: 'key'; readonly group: Group; readonly name: string; readonly key: ExprNode }
+  | { readonly node: 'key'; readonly group: Group; readonly name: string; readonly key: AnyExpr }
   | { readonly node: 'param'; readonly param: AnyParam }
-  | { readonly node: 'binary'; readonly operator: BinaryOperator; readonly left: ExprNode; readonly right: ExprNode }
-  | { readonly node: 'not'; readonly operand: ExprNode }
-  | { readonly node: 'is-null'; readonly operand: ExprNode }
-  | { readonly node: 'is-not-null'; readonly operand: ExprNode }
-  | { readonly node: 'cast'; readonly operand: ExprNode; readonly type: DuckType }
-  | { readonly node: 'try-cast'; readonly operand: ExprNode; readonly type: DuckType }
-  | { readonly node: 'coalesce'; readonly operands: NonEmpty<ExprNode> }
+  | { readonly node: 'binary'; readonly operator: BinaryOperator; readonly left: AnyExpr; readonly right: AnyExpr }
+  | { readonly node: 'not'; readonly operand: AnyExpr }
+  | { readonly node: 'is-null'; readonly operand: AnyExpr }
+  | { readonly node: 'is-not-null'; readonly operand: AnyExpr }
+  | { readonly node: 'cast'; readonly operand: AnyExpr; readonly type: DuckType }
+  | { readonly node: 'try-cast'; readonly operand: AnyExpr; readonly type: DuckType }
+  | { readonly node: 'coalesce'; readonly operands: NonEmpty<AnyExpr> }
   | { readonly node: 'count-rows'; readonly group: Group }
-  | { readonly node: 'aggregate'; readonly group: Group; readonly function: AggregateFunction; readonly argument: ExprNode };
+  | { readonly node: 'aggregate'; readonly group: Group; readonly function: AggregateFunction; readonly argument: AnyExpr };
 
 export class Expr<C extends AnyColumnType, L extends Level, O, E extends Effect> {
   readonly #expr = 'expr';

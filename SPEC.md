@@ -249,7 +249,29 @@ SELECT * FROM "r1" AS "t" ORDER BY … LIMIT ?
 
 The last step is the statement body, never a CTE, so its order is the result's order. A `letCte` binding
 appears once, where it is bound, with its materialization. Compilation returns the document, the result
-contract (the output columns) and the effects, or every scope issue the validation pass found.
+contract (the output columns) and the effects, or every scope issue the validation pass found. This lowering
+is the reference semantics: it binds each node anew wherever it is read, and rewrites nothing.
+
+### 6.1 The IR
+
+`reify(query)` (`src/ir/reify.ts`) turns a query's DAG into the IR of ARCHITECTURE.md, section 7. Every node
+carries the facts it was built with, operands included, so reification reads them instead of computing them
+again. Each relation and each expression that is not an atom (a column, a group key, a parameter) becomes one
+binding, made after everything it reads, with its use count, purity, effects and type, and, for a relation,
+whether its rows are determined. A node read in several places is one object, so it is one binding read that
+many times; a pure expression with the same operation over the same atoms as one already bound is that
+binding. A `letCte` frame is the relation it defines, bound once wherever it is read: that relation reads
+nothing from outside itself, so a handle read outside its `letCte` is a relation like any other, where the
+reference lowering refuses it. A frame no one reads is never bound. The first rows of an order are not
+determined, since nothing yet says its keys are total, and neither is anything that reads them.
+
+`verify(program)` (`src/ir/verify.ts`) checks the IR against the front end's laws and against what each
+binding claims, and returns every issue as a value: a name read before it is bound, a binding nothing reads, a
+use count that is not the count of reads; a column of another scope, or one the input does not have; a
+grouping that reads rows outside an aggregate, or another grouping's key or aggregate; an output with no
+columns, or two columns DuckDB reads as one; a binding that claims to be purer, to raise less, or to be more
+determined than what it reads. Structure is checked first, and the rest only when it is sound. A typed caller
+cannot fail it; it checks Mallard.
 
 ## 7. Results
 
@@ -304,7 +326,8 @@ elsewhere passes for one. The source carries no schema: a caller describes it an
 | `src/types/` | DuckType descriptors and constructors, the generated type catalog, SQL NULL, nullability, float classes, effects, levels, values and their parsers, column types and schemas |
 | `src/emit/` | the document tree and its rendering, quoting, type rendering, parameters |
 | `src/ast/` | the opaque handles, expression and relation nodes, operators and aggregates, generated operator tables, `letCte` |
-| `src/anf/` | lowering to A-normal form and the scope-validation pass |
+| `src/anf/` | lowering to A-normal form and the scope-validation pass: the reference semantics the IR's lowering is tested against |
+| `src/ir/` | the A-normal-form IR, reification of a query's DAG into it, and the verifier |
 | `src/arrow/` | Arrow schema contracts (phase 2) |
 | `src/node/` | the `@duckdb/node-api` adapter: driver types to DuckType, driver values to raw values, describing a source, running a compiled query, recognizing engine failures by their generated exception classes |
 | `src/index.ts` | the public entry, `mallard` |

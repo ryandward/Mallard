@@ -14,7 +14,7 @@ import { typeSql } from '../emit/type_sql.ts';
 import type { Effect } from '../types/axes.ts';
 import { collisions, foldedName } from '../types/duck_type.ts';
 import { gather, itemsOf, ok, type NonEmpty, type Result } from '../types/result.ts';
-import type { ExprNode, Group, Output, Schema, Scope } from '../ast/expr.ts';
+import type { AnyExpr, ExprNode, Group, Output, Schema, Scope } from '../ast/expr.ts';
 import { insideLets, type Item, type LetFrame, type Materialization, type OrderNode, type OrderedPlan, type Order, type Origin, type PlanOf, type Query, type RelNode } from '../ast/relation.ts';
 
 /** Why a query does not compile. */
@@ -62,7 +62,7 @@ const isAtomic = (node: ExprNode): boolean => {
     case 'aggregate':
       return true;
     case 'key':
-      return isAtomic(node.key);
+      return isAtomic(node.key.node);
     case 'binary':
     case 'not':
     case 'is-null':
@@ -71,15 +71,16 @@ const isAtomic = (node: ExprNode): boolean => {
   }
 };
 
-const operand = (node: ExprNode, context: Context): Written => {
-  const inner = expression(node, context);
-  return isAtomic(node) ? inner : { doc: parens(inner.doc), issues: inner.issues };
+const operand = (expr: AnyExpr, context: Context): Written => {
+  const inner = expression(expr, context);
+  return isAtomic(expr.node) ? inner : { doc: parens(inner.doc), issues: inner.issues };
 };
 
 /** A row's context, for the arguments of an aggregate and the keys of a grouping. */
 const rowsOf = (context: Context): Context => ({ at: 'rows', scope: context.scope });
 
-const expression = (node: ExprNode, context: Context): Written => {
+const expression = (expr: AnyExpr, context: Context): Written => {
+  const node = expr.node;
   switch (node.node) {
     case 'column':
       return {
@@ -131,7 +132,7 @@ const groupIssues = (group: Group, aggregate: string, context: Context): readonl
 /** A projection's items, `expression AS "name"`, refusing two names DuckDB would read as one. */
 const projectionOf = (listed: readonly Item[], context: Context): Written => {
   const each = wrote(
-    listed.map((item) => wrote([expression(item.node, context)], (docs) => concat(...docs, text(` AS ${identifier(item.name)}`)))),
+    listed.map((item) => wrote([expression(item.expr, context)], (docs) => concat(...docs, text(` AS ${identifier(item.name)}`)))),
     (docs) => join(docs, ', '),
   );
   const duplicates = collisions(
@@ -143,7 +144,7 @@ const projectionOf = (listed: readonly Item[], context: Context): Written => {
 
 const orderKeys = (keys: NonEmpty<OrderNode>, context: Context): Written =>
   wrote(
-    itemsOf(keys).map((key) => wrote([expression(key.node, context)], (docs) => concat(...docs, text(` ${key.direction} ${key.nulls}`)))),
+    itemsOf(keys).map((key) => wrote([expression(key.expr, context)], (docs) => concat(...docs, text(` ${key.direction} ${key.nulls}`)))),
     (docs) => join(docs, ', '),
   );
 
@@ -197,7 +198,7 @@ const bind = (before: Lowered, select: Written): Lowered => {
 const lower = (node: RelNode, environment: Environment, next: number): Lowered => {
   switch (node.rel) {
     case 'source': {
-      const columns = node.source.columns.map((name) => `${ROW_ALIAS}.${identifier(name)} AS ${identifier(name)}`).join(', ');
+      const columns = node.source.columns.map((stated) => `${ROW_ALIAS}.${identifier(stated.name)} AS ${identifier(stated.name)}`).join(', ');
       return bind({ bindings: [], from: originDoc(node.source.origin), issues: [], next }, written(concat(text(`SELECT ${columns} FROM `), originDoc(node.source.origin), text(` AS ${ROW_ALIAS}`))));
     }
     case 'cte': {
@@ -222,7 +223,7 @@ const lower = (node: RelNode, environment: Environment, next: number): Lowered =
     case 'group': {
       const from = lower(node.from, environment, next);
       const listed = projectionOf(node.items, { at: 'groups', scope: node.scope, group: node.group });
-      const keys = wrote(node.keys.map((key) => expression(key.node, { at: 'rows', scope: node.scope })), (docs) => join(docs, ', '));
+      const keys = wrote(node.keys.map((key) => expression(key.expr, { at: 'rows', scope: node.scope })), (docs) => join(docs, ', '));
       const grouped = node.keys.length === 0 ? text('') : concat(text(' GROUP BY '), keys.doc);
       return bind(from, { doc: concat(text('SELECT '), listed.doc, text(' FROM '), from.from, text(` AS ${ROW_ALIAS}`), grouped), issues: [...listed.issues, ...keys.issues] });
     }

@@ -15,9 +15,9 @@
 import { Param, type BindIssue } from '../emit/param.ts';
 import type { Effect, Level, Nullability } from '../types/axes.ts';
 import { FLOATNESS, type FloatnessOf, type ScalarKind } from '../types/catalog.generated.ts';
-import { column, type AnyColumnType } from '../types/column.ts';
+import { column, type AnyColumnType, type Column } from '../types/column.ts';
 import { failed, itemsOf, ok, type NonEmpty, type Result } from '../types/result.ts';
-import { Expr, Group, Scope, type AggregateFunction, type ExprNode, type Output, type Owner, type Schema } from './expr.ts';
+import { Expr, Group, Scope, type AggregateFunction, type AnyExpr, type ExprNode, type Holder, type Output, type Owner, type Schema } from './expr.ts';
 import { AVG, MAX, MIN, SUM, type Avg, type Max, type Min, type Sum } from './operators.generated.ts';
 import type { ScalarExpr } from './ops.ts';
 
@@ -54,20 +54,26 @@ export class UnverifiedSql {
 /** Where a source's rows come from: a table the database holds, or SQL text a caller wrote. Mallard reads no files. */
 export type Origin = { readonly origin: 'table'; readonly name: QualifiedName } | { readonly origin: 'unverified'; readonly text: UnverifiedSql };
 
+/** A column a source states it has: its name, and what it holds. */
+export interface SourceColumn {
+  readonly name: string;
+  readonly column: Column<AnyColumnType>;
+}
+
 /** A source as the compiler reads it: where its rows come from, and the columns of them its relation has. */
 export interface Source {
   readonly origin: Origin;
-  readonly columns: readonly string[];
+  readonly columns: readonly SourceColumn[];
 }
 
 /** An output column of a step: its name, and the expression that computes it. */
 export interface Item {
   readonly name: string;
-  readonly node: ExprNode;
+  readonly expr: AnyExpr;
 }
 
 export interface OrderNode {
-  readonly node: ExprNode;
+  readonly expr: AnyExpr;
   readonly direction: 'ASC' | 'DESC';
   readonly nulls: 'NULLS FIRST' | 'NULLS LAST';
 }
@@ -98,7 +104,7 @@ export interface OrderedPlan {
 export type RelNode =
   | { readonly rel: 'source'; readonly source: Source }
   | { readonly rel: 'cte'; readonly frame: LetFrame }
-  | { readonly rel: 'where'; readonly from: RelNode; readonly scope: Scope; readonly predicate: ExprNode }
+  | { readonly rel: 'where'; readonly from: RelNode; readonly scope: Scope; readonly predicate: AnyExpr }
   | { readonly rel: 'select'; readonly from: RelNode; readonly scope: Scope; readonly items: readonly Item[] }
   | { readonly rel: 'group'; readonly from: RelNode; readonly scope: Scope; readonly group: Group; readonly keys: readonly Item[]; readonly items: readonly Item[] }
   | { readonly rel: 'first-rows'; readonly plan: OrderedPlan }
@@ -169,7 +175,11 @@ const columnsOf =
 
 /** A relation read from an origin, with the columns of it the caller states, and only those. */
 export const sourced = <S extends Schema>(origin: Origin, columns: Output<S>): Relation<S, never> =>
-  new Relation({ rel: 'source', source: { origin, columns: Object.keys(columns) } }, columns);
+  new Relation({ rel: 'source', source: { origin, columns: sourceColumnsOf(columns) } }, columns);
+
+/** The columns a source states, each by name with what it holds. */
+const sourceColumnsOf = (columns: { readonly [name: string]: Holder<AnyColumnType> }): readonly SourceColumn[] =>
+  Object.entries(columns).map(([name, holder]): SourceColumn => ({ name, column: holder.column }));
 
 /** A table the database holds, with the columns the caller states it has; running a query over it checks them. */
 export const table = <S extends Schema>(name: QualifiedName, columns: Output<S>): Relation<S, never> => sourced({ origin: 'table', name }, columns);
@@ -180,7 +190,7 @@ export type RowProjection<R extends Schema, O, E extends Effect> = { readonly [K
 /** Expressions by name, of any column type, as the compiler lists them. */
 type Exprs<L extends Level, O, E extends Effect> = { readonly [name: string]: Expr<AnyColumnType, L, O, E> };
 
-const listed = <L extends Level, O, E extends Effect>(projection: Exprs<L, O, E>): readonly Item[] => Object.entries(projection).map(([name, expr]) => ({ name, node: expr.node }));
+const listed = <L extends Level, O, E extends Effect>(projection: Exprs<L, O, E>): readonly Item[] => Object.entries(projection).map(([name, expr]): Item => ({ name, expr }));
 
 const projectionEffects = <L extends Level, O, E extends Effect>(projection: Exprs<L, O, E>): readonly E[] => Object.values(projection).flatMap((expr) => expr.effects);
 
@@ -207,7 +217,7 @@ export const where = <S extends Schema, F extends symbol, E extends Effect = nev
 ): Query<S, F, 'unordered', E | EP> => {
   const scope = new Scope();
   const condition = predicate(columnsOf(from.output, scope));
-  return new Query<S, F, 'unordered', E | EP>({ rel: 'where', from: nodeOf(from), scope, predicate: condition.node }, from.output, 'unordered', [...effectsOf(from), ...condition.effects]);
+  return new Query<S, F, 'unordered', E | EP>({ rel: 'where', from: nodeOf(from), scope, predicate: condition }, from.output, 'unordered', [...effectsOf(from), ...condition.effects]);
 };
 
 /** What `sum` and `avg` can fail with, by whether their argument computes in floats or exactly. */
@@ -238,17 +248,17 @@ export type GroupProjection<R extends Schema, G, E extends Effect> = { readonly 
 /** The keys a grouping groups by: row-level expressions, by name. */
 export type Keys<K extends Schema, O, E extends Effect> = { readonly [N in keyof K]: Expr<K[N], 'const' | 'row', O, E> };
 
-const aggregate = (group: Group, aggregateFunction: AggregateFunction, argument: ExprNode): ExprNode => ({ node: 'aggregate', group, function: aggregateFunction, argument });
+const aggregate = (group: Group, aggregateFunction: AggregateFunction, argument: AnyExpr): ExprNode => ({ node: 'aggregate', group, function: aggregateFunction, argument });
 
 const contextOf = <S extends Schema, K extends Schema, EK extends Effect>(output: Output<S>, scope: Scope, group: Group, keys: Keys<K, Scope, EK>): GroupContext<S, K, Scope, Group> => ({
   key: <N extends keyof K & string>(name: N): Expr<K[N], 'group', Group, never> =>
-    new Expr<K[N], 'group', Group, never>({ node: 'key', group, name, key: keys[name].node }, keys[name].column, 'group', [group], []),
+    new Expr<K[N], 'group', Group, never>({ node: 'key', group, name, key: keys[name] }, keys[name].column, 'group', [group], []),
   rows: columnsOf(output, scope),
   count: () => new Expr({ node: 'count-rows', group }, column('BIGINT', 'not-null'), 'group', [group], []),
-  sum: (argument) => new Expr(aggregate(group, 'sum', argument.node), column(SUM[argument.column.type.kind], 'nullable'), 'group', [group], [...argument.effects, ...SUM_EFFECTS[FLOATNESS[argument.column.type.kind]]]),
-  avg: (argument) => new Expr(aggregate(group, 'avg', argument.node), column(AVG[argument.column.type.kind], 'nullable'), 'group', [group], [...argument.effects, ...SUM_EFFECTS[FLOATNESS[argument.column.type.kind]]]),
-  min: (argument) => new Expr(aggregate(group, 'min', argument.node), column(MIN[argument.column.type.kind], 'nullable'), 'group', [group], argument.effects),
-  max: (argument) => new Expr(aggregate(group, 'max', argument.node), column(MAX[argument.column.type.kind], 'nullable'), 'group', [group], argument.effects),
+  sum: (argument) => new Expr(aggregate(group, 'sum', argument), column(SUM[argument.column.type.kind], 'nullable'), 'group', [group], [...argument.effects, ...SUM_EFFECTS[FLOATNESS[argument.column.type.kind]]]),
+  avg: (argument) => new Expr(aggregate(group, 'avg', argument), column(AVG[argument.column.type.kind], 'nullable'), 'group', [group], [...argument.effects, ...SUM_EFFECTS[FLOATNESS[argument.column.type.kind]]]),
+  min: (argument) => new Expr(aggregate(group, 'min', argument), column(MIN[argument.column.type.kind], 'nullable'), 'group', [group], argument.effects),
+  max: (argument) => new Expr(aggregate(group, 'max', argument), column(MAX[argument.column.type.kind], 'nullable'), 'group', [group], argument.effects),
 });
 
 /** As with `select`, the keys' and the projection's effects fall back to every effect statically; the runtime list is exact. */
@@ -292,10 +302,10 @@ export type Nulls = 'nulls-first' | 'nulls-last';
 const NULLS = { 'nulls-first': 'NULLS FIRST', 'nulls-last': 'NULLS LAST' } as const;
 
 export const ascending = <C extends AnyColumnType, O, E extends Effect>(expr: Expr<C, 'const' | 'row', O, E>, nulls: Nulls): OrderKey<O, E> =>
-  new OrderKey({ node: expr.node, direction: 'ASC', nulls: NULLS[nulls] }, expr.owners, expr.effects);
+  new OrderKey({ expr, direction: 'ASC', nulls: NULLS[nulls] }, expr.owners, expr.effects);
 
 export const descending = <C extends AnyColumnType, O, E extends Effect>(expr: Expr<C, 'const' | 'row', O, E>, nulls: Nulls): OrderKey<O, E> =>
-  new OrderKey({ node: expr.node, direction: 'DESC', nulls: NULLS[nulls] }, expr.owners, expr.effects);
+  new OrderKey({ expr, direction: 'DESC', nulls: NULLS[nulls] }, expr.owners, expr.effects);
 
 export const orderBy = <S extends Schema, F extends symbol, E extends Effect = never, EO extends Effect = never>(
   from: Readable<S, F, E>,
