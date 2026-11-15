@@ -1,7 +1,8 @@
 /**
  * `compile` means what the query means: for random queries over a random table, DuckDB 2.0 returns for the SQL
  * `compile` writes the rows the evaluator computes from the query itself, apart from reification, lowering and
- * DuckDB. The generated queries end unordered, so their rows are compared as multisets.
+ * DuckDB. The generated queries end unordered, so their rows are compared as multisets, a DOUBLE within a relative
+ * tolerance (`pipelines.ts`).
  */
 import type { DuckDBConnection } from '@duckdb/node-api';
 import { describe, expect, it } from 'vitest';
@@ -9,7 +10,7 @@ import { Query } from '../src/ast/relation.ts';
 import { atBoundary } from '../src/node/engine_error.ts';
 import { inOrder, withEngine } from './harness/engine.ts';
 import { valuesOf, type Table } from './harness/evaluate.ts';
-import { agreed, compared, type Compared } from './harness/pipelines.ts';
+import { compared, type Compared } from './harness/pipelines.ts';
 import { UNIFORM_TABLE, nextSeed, uniformQuery, uniformRows, type Uniformly } from './harness/uniform.ts';
 
 /** One query, both ways, under the seed that made it. */
@@ -17,7 +18,7 @@ interface Seeded extends Compared {
   readonly seed: number;
 }
 
-const BARE: Compared = { reference: { ran: 'refused', issues: 'a bare table' }, ir: { ran: 'refused', issues: 'a bare table' } };
+const BARE: Compared = { reference: { ran: 'refused', issues: 'a bare table' }, ir: { ran: 'refused', issues: 'a bare table' }, agreed: true };
 
 const TABLES: readonly Table[] = [{ name: UNIFORM_TABLE, rows: uniformRows(7, 40) }];
 
@@ -35,6 +36,6 @@ describe('compile', () => {
       await atBoundary(connection.run(`CREATE TABLE ${UNIFORM_TABLE} (a DOUBLE, b DOUBLE, c DOUBLE); INSERT INTO ${UNIFORM_TABLE} VALUES ${valuesOf(uniformRows(7, 40))}`));
       return inOrder(SEEDS, (seed) => seeded(connection, seed, uniformQuery(seed)));
     });
-    expect({ compared: comparisons.length, differ: comparisons.filter((each) => !agreed(each)) }).toEqual({ compared: 1000, differ: [] });
+    expect({ compared: comparisons.length, differ: comparisons.filter((each) => !each.agreed) }).toEqual({ compared: 1000, differ: [] });
   });
 });

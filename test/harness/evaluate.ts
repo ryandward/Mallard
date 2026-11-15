@@ -7,9 +7,8 @@
  * three-valued, a filter keeps a row only where its predicate is true, COALESCE evaluates an operand only where
  * those before it are NULL, and an aggregate skips NULLs. An INTEGER outside its range fails as an overflow.
  *
- * Rows come out as DuckDB's client writes them as JSON (`getRowsJson`), each row as `JSON.stringify` writes that,
- * so the two compare as text: a BIGINT or HUGEINT as a string of its digits, a DOUBLE or an INTEGER as a number,
- * NULL as `null`.
+ * Rows come out by column name, as `pipelines.ts` compares them with DuckDB's: a BIGINT or a HUGEINT is a
+ * JavaScript bigint, a DOUBLE or an INTEGER a number, NULL is SQL's.
  */
 import type { AggregateFunction, AnyExpr, BinaryOperator, Schema } from '../../src/ast/expr.ts';
 import { insideLets, type Item, type Limit, type OrderNode, type OrderedPlan, type Order, type PlanOf, type Query, type RelNode, type SourceColumn } from '../../src/ast/relation.ts';
@@ -441,12 +440,12 @@ const relationRows = (node: RelNode, tables: readonly Table[]): Evaluated<readon
   }
 };
 
-/** A query's rows, each as text, in its order where it has one; or why there are none. */
-export const evaluate = <S extends Schema, O extends Order, E extends Effect>(query: Query<S, never, O, E>, tables: readonly Table[]): Evaluated<readonly string[]> => {
+/** A query's rows, in its order where it has one; or why there are none. */
+export const evaluate = <S extends Schema, O extends Order, E extends Effect>(query: Query<S, never, O, E>, tables: readonly Table[]): Evaluated<readonly Row[]> => {
   const plans: { readonly [K in Order]: (plan: PlanOf[K]) => Evaluated<readonly Row[]> } = {
     unordered: (plan) => relationRows(plan, tables),
     ordered: (plan) => orderedRows(plan, tables),
     limited: (plan) => orderedRows(plan, tables),
   };
-  return map(plans[query.order](query.plan), (rows) => rows.map(rowText));
+  return plans[query.order](query.plan);
 };

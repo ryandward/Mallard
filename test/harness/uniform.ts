@@ -3,11 +3,11 @@
  * table whose every column, and every relation built from it, is a nullable DOUBLE named `a`, `b` or `c`. One
  * schema throughout lets a seeded generator choose any operator at any step and stay typed.
  *
- * The values are small integers and halves, and the queries add, subtract, and multiply by 0, 1/2, -1 or 2, but
- * never multiply two values, so every value they compute stays exact in binary floating point: a sum is the same
- * whatever order the engine adds in, and the evaluator (`evaluate.ts`) computes the same rows as DuckDB. The first
- * rows of an order are ordered by all three columns, so tied rows are equal rows, and which of them are kept
- * cannot change the result.
+ * The values are small integers and halves, and the queries add, subtract, multiply by a constant and multiply
+ * two values together. A product of products soon needs more bits than a DOUBLE holds, and then a sum depends on
+ * the order DuckDB adds in, so DOUBLE results are compared with the evaluator's (`evaluate.ts`) within a relative
+ * tolerance (`pipelines.ts`). The first rows of an order are ordered by all three columns, so tied rows are equal
+ * rows, and which of them are kept cannot change the result.
  */
 import { add, coalesce, double, gt, isNotNull, multiply, subtract, tryCast } from '../../src/ast/ops.ts';
 import { ascending, descending, groupBy, limit, orderBy, select, table, unordered, where, type Columns, type Readable, type RowProjection } from '../../src/ast/relation.ts';
@@ -81,7 +81,7 @@ const valueOf = <O>(c: Columns<Uniform, O>, seed: number): ScalarExpr<'DOUBLE', 
       return subtract(c(nameOf(first)), c(nameOf(second)));
     case 3: {
       const sum = add(c(nameOf(first)), c(nameOf(second)));
-      return add(sum, sum);
+      return multiply(sum, sum);
     }
     case 4: {
       const difference = subtract(c(nameOf(first)), c(nameOf(second)));
@@ -143,7 +143,7 @@ const grouped = (relation: Uniformly, seed: number): Uniformly => {
         (c) => ({ a: c(nameOf(seed)) }),
         (g) => {
           const spread = subtract(g.max(g.rows(nameOf(second))), g.sum(g.rows(nameOf(third))));
-          return { a: g.key('a'), b: spread, c: add(spread, spread) };
+          return { a: g.key('a'), b: spread, c: multiply(spread, spread) };
         },
       );
     default:

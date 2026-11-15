@@ -200,6 +200,16 @@ const filteredChain = (depth: number): Result<AnyQuery, unknown> => map(integer(
 
 const filteredLengthOf = (depth: number): Result<number, unknown> => andThen(filteredChain(depth), (query) => map(compile(query), (compiled) => compiled.sql.length));
 
+/** Whether a query, where it was built, came to the same thing both ways. */
+const agreedIn = (both: Result<Compared, unknown>): boolean => {
+  switch (both.result) {
+    case 'ok':
+      return both.value.agreed;
+    case 'failed':
+      return false;
+  }
+};
+
 /** A query both ways, where it was built: compiled and run, and evaluated. */
 const bothOf = async (connection: DuckDBConnection, query: Result<AnyQuery, unknown>): Promise<Result<Compared, unknown>> => {
   switch (query.result) {
@@ -254,6 +264,6 @@ describe('block fusion', () => {
       return inOrder(RUNS, async (each) => ({ name: each.name, both: await bothOf(connection, each.query) }));
     });
     expect(outcomes.map((each) => ({ name: each.name, ran: map(each.both, (both) => both.reference.ran) }))).toEqual(RUNS.map((each) => ({ name: each.name, ran: ok('rows') })));
-    expect(outcomes).toEqual(outcomes.map((each) => ({ ...each, both: map(each.both, (both) => ({ ...both, ir: both.reference })) })));
+    expect(outcomes.filter((each) => !agreedIn(each.both))).toEqual([]);
   });
 });

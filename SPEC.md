@@ -400,7 +400,9 @@ overloads and costs, every part citing the source it mirrors, and checked agains
 - **Differential**: random queries over a random table, and the lowering's pinned queries, are compiled and run
   on DuckDB, and their rows compared with the rows an evaluator of the query DAG computes over the same rows in
   memory (`test/harness/evaluate.ts`), apart from reification, lowering and DuckDB. The evaluator refuses by name
-  what it does not evaluate, so a query that strays outside it fails rather than agreeing by accident.
+  what it does not evaluate, so a query that strays outside it fails rather than agreeing by accident. Rows are
+  compared by column name, a DOUBLE within a relative tolerance and every other type exactly, since DuckDB adds a
+  sum in an order of its own (`test/harness/pipelines.ts`).
 - **End to end** (`test/e2e/`, read in place from `~/Downloads`): the test's own setup loads each CSV file
   once into a table with one DuckDB statement, outside Mallard; the table's schema parses into Mallard's types
   and renders back to exactly what DuckDB's `DESCRIBE` prints, and a typed query over the table returns what
