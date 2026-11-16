@@ -41,19 +41,20 @@
 import type { BinaryOperator } from '../ast/expr.ts';
 import type { Limit, Origin, UnverifiedSql } from '../ast/relation.ts';
 import type { AnyParam } from '../emit/param.ts';
-import type {
-  CommonTableExpressionInfo,
-  CTEMaterialize,
-  Entry,
-  FunctionExpression,
-  Nullable,
-  OrderByNode,
-  ParsedExpression,
-  ResultModifier,
-  SelectNode,
-  SelectStatement,
-  TableRef,
-  TypeExpression,
+import {
+  writeParsedExpression,
+  type CommonTableExpressionInfo,
+  type CTEMaterialize,
+  type Entry,
+  type FunctionExpression,
+  type Nullable,
+  type OrderByNode,
+  type ParsedExpression,
+  type ResultModifier,
+  type SelectNode,
+  type SelectStatement,
+  type TableRef,
+  type TypeExpression,
 } from '../emit/sql_ast.generated.ts';
 import type { Level } from '../types/axes.ts';
 import { SCALAR_SQL } from '../types/catalog.generated.ts';
@@ -255,12 +256,48 @@ const operatorOf = (type: 'OPERATOR_NOT' | 'OPERATOR_IS_NULL' | 'OPERATOR_IS_NOT
  */
 type Shape = 'column' | 'parameter' | 'bound' | 'computed';
 
+/**
+ * A read of a computed item of the SELECT below: on the row, which computes the item again each time it is written;
+ * or inside an aggregate, which computes it again only once for the aggregate, however many copies of the aggregate
+ * are written, since DuckDB computes each aggregate of a grouping once.
+ */
+type Read = { readonly read: 'row'; readonly item: string } | { readonly read: 'aggregate'; readonly aggregate: ExpressionName; readonly item: string };
+
 /** An expression written for a SELECT: its shape, and each computed item of the SELECT below that it reads, once per read. */
 interface Written {
   readonly expression: ParsedExpression;
   readonly shape: Shape;
-  readonly reads: readonly string[];
+  readonly reads: readonly Read[];
 }
+
+/** A read inside the aggregate `aggregate`. */
+const insideAggregate = (read: Read, aggregate: ExpressionName): Read => ({ read: 'aggregate', aggregate, item: read.item });
+
+const rowItem = (read: Read): readonly string[] => {
+  switch (read.read) {
+    case 'row':
+      return [read.item];
+    case 'aggregate':
+      return [];
+  }
+};
+
+const aggregateRead = (read: Read): readonly { readonly aggregate: ExpressionName; readonly item: string }[] => {
+  switch (read.read) {
+    case 'row':
+      return [];
+    case 'aggregate':
+      return [{ aggregate: read.aggregate, item: read.item }];
+  }
+};
+
+/** The items some reads compute again, once for each time: a read on the row each time, and a read inside an aggregate once for the aggregate. */
+const itemsComputed = (reads: readonly Read[]): readonly string[] => [
+  ...reads.flatMap(rowItem),
+  ...Map.groupBy(reads.flatMap(aggregateRead), (read) => read.aggregate)
+    .values()
+    .flatMap((inside) => new Set(inside.map((read) => read.item))),
+];
 
 /** An expression computed from written operands, which reads what they read. */
 const computed = (operands: readonly Written[], expression: ParsedExpression): Written => ({ expression, shape: 'computed', reads: operands.flatMap((operand) => operand.reads) });
@@ -301,7 +338,9 @@ const atomWritten = (atom: Atom, resolve: Resolve, lowering: Lowering): Result<W
             case 'no':
               return failed({ issue: 'unbound-expression', name: atom.name });
             case 'yes':
-              return operationWritten(seen.binding.operation, resolve, lowering);
+              return isAggregate(seen.binding.operation)
+                ? map(operationWritten(seen.binding.operation, resolve, lowering), (written): Written => ({ ...written, reads: written.reads.map((read) => insideAggregate(read, atom.name)) }))
+                : operationWritten(seen.binding.operation, resolve, lowering);
           }
         }
       }
@@ -757,14 +796,14 @@ const readThrough = (from: TableRef, names: NonEmpty<string>): Block => {
 };
 
 /** The reads a copy of an item counts: one for an item computed again wherever it is copied, none for any other. */
-const readsOfCopy = (item: Item): readonly string[] => {
+const readsOfCopy = (item: Item): readonly Read[] => {
   switch (item.shape) {
     case 'column':
     case 'parameter':
     case 'bound':
       return [];
     case 'computed':
-      return [item.name];
+      return [{ read: 'row', item: item.name }];
   }
 };
 
@@ -943,10 +982,10 @@ const placedOver = <T>(over: Block, write: (over: Block) => Result<Attempt<T>, L
 /** Whether expressions written for an operator that keeps the SELECT list read none of its computed items. */
 const readsNone = <T>(attempt: Attempt<T>): boolean => attempt.written.every((each) => each.reads.length === 0);
 
-/** Whether expressions written for an operator that replaces the SELECT list read each computed item at most once. */
+/** Whether expressions written for an operator that replaces the SELECT list compute each computed item again at most once. */
 const readsOnce = <T>(attempt: Attempt<T>): boolean => {
-  const reads = attempt.written.flatMap((each) => each.reads);
-  return new Set(reads).size === reads.length;
+  const items = itemsComputed(attempt.written.flatMap((each) => each.reads));
+  return new Set(items).size === items.length;
 };
 
 const itemsAttempt = (sources: readonly Source[], resolve: Resolve): Result<Attempt<readonly Item[]>, LowerIssue> =>
@@ -1020,12 +1059,41 @@ const layered = (base: Layered, plan: Plan, resolveOf: (block: Block) => Resolve
 const sharedUnder = (input: Block, roots: readonly Root[], lowering: Lowering, at: RelationName): Result<Layered, LowerIssue> =>
   andThen(roots.length === 0 ? ok(UNSHARED) : planOf(roots, 'rows', new Set(input.named.keys()), lowering), (plan) => layered({ block: input, hoisted: new Map() }, plan, rowsResolve, lowering, at));
 
-const conjoined = (block: Block, predicate: ParsedExpression): Block => {
+/**
+ * A clause's conjuncts with a predicate added, unless the clause already holds it and evaluating it again gives the
+ * same answer: a predicate ANDed with itself is the predicate, TRUE, FALSE or NULL alike. Two filters with one pure
+ * predicate read one expression, since reification shares it, and would otherwise compute it twice.
+ */
+const withConjunct = (conjuncts: readonly ParsedExpression[], predicate: ParsedExpression, repeatable: boolean): readonly ParsedExpression[] => {
+  const key = writeParsedExpression(predicate);
+  return repeatable && conjuncts.some((conjunct) => writeParsedExpression(conjunct) === key) ? conjuncts : [...conjuncts, predicate];
+};
+
+const conjoined = (block: Block, predicate: ParsedExpression, repeatable: boolean): Block => {
   switch (block.grouping.grouped) {
     case 'no':
-      return { ...block, where: [...block.where, predicate] };
+      return { ...block, where: withConjunct(block.where, predicate, repeatable) };
     case 'yes':
-      return { ...block, having: [...block.having, predicate] };
+      return { ...block, having: withConjunct(block.having, predicate, repeatable) };
+  }
+};
+
+/** Whether an atom gives the same value on a row however many times it is evaluated there: any but a volatile expression. */
+const repeatableAtom = (atom: Atom, lowering: Lowering): boolean => {
+  switch (atom.atom) {
+    case 'expression': {
+      const binding = seenIn(lowering.expressions, atom.name);
+      switch (binding.seen) {
+        case 'yes':
+          return binding.binding.purity !== 'volatile';
+        case 'no':
+          return false;
+      }
+    }
+    case 'column':
+    case 'key':
+    case 'param':
+      return true;
   }
 };
 
@@ -1035,7 +1103,7 @@ const filtered = (input: Block, predicate: Atom, at: RelationName, lowering: Low
     const reading: Lowering = { ...lowering, hoisted: shared.hoisted };
     return andThen(
       writtenOver(open(shared.block), (over) => map(atomWritten(predicate, rowsResolve(over), reading), (written) => ({ value: written.expression, written: [written] })), readsNone),
-      ({ block, value }) => restricted(conjoined(block, value), input, at),
+      ({ block, value }) => restricted(conjoined(block, value, repeatableAtom(predicate, lowering)), input, at),
     );
   });
 
