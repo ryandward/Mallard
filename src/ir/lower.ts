@@ -934,9 +934,11 @@ interface Placed<T> {
 
 /** An operator's expressions over a block, where they fuse into it; over the block wrapped, where they would not. */
 const writtenOver = <T>(block: Block, write: (over: Block) => Result<Attempt<T>, LowerIssue>, fuses: (attempt: Attempt<T>) => boolean): Result<Placed<T>, LowerIssue> =>
-  andThen(write(block), (attempt) =>
-    fuses(attempt) ? ok({ block, value: attempt.value }) : map(write(wrapped(block)), (again): Placed<T> => ({ block: wrapped(block), value: again.value })),
-  );
+  andThen(write(block), (attempt) => (fuses(attempt) ? ok({ block, value: attempt.value }) : placedOver(wrapped(block), write)));
+
+/** An operator's expressions written over `over`, and `over` with them: where they do not fuse, the block below wrapped as a subquery. */
+const placedOver = <T>(over: Block, write: (over: Block) => Result<Attempt<T>, LowerIssue>): Result<Placed<T>, LowerIssue> =>
+  map(write(over), (attempt): Placed<T> => ({ block: over, value: attempt.value }));
 
 /** Whether expressions written for an operator that keeps the SELECT list read none of its computed items. */
 const readsNone = <T>(attempt: Attempt<T>): boolean => attempt.written.every((each) => each.reads.length === 0);
@@ -976,30 +978,43 @@ const passThrough = (block: Block, layer: number, tops: ReadonlyMap<string, numb
     .filter((item) => carried(item.name, layer, tops))
     .map((item): Source => ({ name: item.name, write: (resolve) => resolve.column(item.name) }));
 
-/** The layers of a plan, lowest first. */
-const layersOf = (plan: Plan): readonly number[] => [...new Set(plan.hoisted.map((each) => each.layer))].toSorted((lower, higher) => lower - higher);
+/** One layer of a plan: its number, and the shared expressions computed in it. */
+interface Layer {
+  readonly layer: number;
+  readonly members: readonly Planned[];
+}
 
-/** One layer: what the layers above still read, carried through, and this layer's shared expressions, each written over the layers below it. */
-const layerOver = (below: Layered, layer: number, plan: Plan, resolveOf: (block: Block) => Resolve, lowering: Lowering, at: RelationName): Result<Layered, LowerIssue> => {
-  const opened = open(below.block);
-  const reading: Lowering = { ...lowering, hoisted: below.hoisted };
-  const members = plan.hoisted.filter((each) => each.layer === layer);
-  const tops = new Map(plan.hoisted.map((each): readonly [string, number] => [each.column, each.top]));
+/** The layers of a plan, lowest first. */
+const layersOf = (plan: Plan): readonly Layer[] =>
+  Array.from(Map.groupBy(plan.hoisted, (each) => each.layer), ([layer, members]): Layer => ({ layer, members })).toSorted((lower, higher) => lower.layer - higher.layer);
+
+/**
+ * One layer: what the layers above still read, carried through, and this layer's shared expressions, each written
+ * over the layers below it.
+ */
+const layerOver = (below: Block, layer: Layer, tops: ReadonlyMap<string, number>, resolveOf: (block: Block) => Resolve, reading: Lowering, at: RelationName): Result<Block, LowerIssue> => {
+  const opened = open(below);
   const sources: readonly Source[] = [
-    ...passThrough(opened, layer, tops),
-    ...members.map((member): Source => ({ name: member.column, write: (resolve) => operationWritten(member.binding.operation, resolve, reading) })),
+    ...passThrough(opened, layer.layer, tops),
+    ...layer.members.map((member): Source => ({ name: member.column, write: (resolve) => operationWritten(member.binding.operation, resolve, reading) })),
   ];
-  return andThen(writtenOver(opened, (over) => itemsAttempt(sources, resolveOf(over)), readsOnce), ({ block, value }) =>
-    map(
-      nonEmpty(value, at),
-      (items): Layered => ({ block: withItems(block, items), hoisted: new Map([...below.hoisted, ...members.map((member): readonly [ExpressionName, string] => [member.binding.name, member.column])]) }),
-    ),
-  );
+  return andThen(writtenOver(opened, (over) => itemsAttempt(sources, resolveOf(over)), readsOnce), ({ block, value }) => map(nonEmpty(value, at), (items) => withItems(block, items)));
 };
 
-/** A block with each layer of a plan built over it, lowest first. */
-const layered = (base: Layered, plan: Plan, resolveOf: (block: Block) => Resolve, lowering: Lowering, at: RelationName): Result<Layered, LowerIssue> =>
-  layersOf(plan).reduce<Result<Layered, LowerIssue>>((built, layer) => andThen(built, (below) => layerOver(below, layer, plan, resolveOf, lowering, at)), ok(base));
+/**
+ * A block with each layer of a plan built over it, lowest first. A shared expression's layer is one above the
+ * deepest shared expression it reads, so whatever a layer's members read through a hidden column lies in a layer
+ * below theirs, and one map of every hidden column, made once, serves each layer.
+ */
+const layered = (base: Layered, plan: Plan, resolveOf: (block: Block) => Resolve, lowering: Lowering, at: RelationName): Result<Layered, LowerIssue> => {
+  const hoisted = new Map([...base.hoisted, ...plan.hoisted.map((member): readonly [ExpressionName, string] => [member.binding.name, member.column])]);
+  const reading: Lowering = { ...lowering, hoisted };
+  const tops = new Map(plan.hoisted.map((each): readonly [string, number] => [each.column, each.top]));
+  return map(
+    layersOf(plan).reduce<Result<Block, LowerIssue>>((built, layer) => andThen(built, (below) => layerOver(below, layer, tops, resolveOf, reading, at)), ok(base.block)),
+    (block): Layered => ({ block, hoisted }),
+  );
+};
 
 /** An operator's shared expressions, computed in layers over its input, which it reads row by row. */
 const sharedUnder = (input: Block, roots: readonly Root[], lowering: Lowering, at: RelationName): Result<Layered, LowerIssue> =>

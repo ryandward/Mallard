@@ -25,7 +25,7 @@
  * as that text in parentheses, under the table's alias, or under its name when it has none.
  */
 import type { UnverifiedSql } from '../ast/relation.ts';
-import { gather } from '../types/result.ts';
+import { gather, type NonEmpty } from '../types/result.ts';
 import { identifier, stringLiteral } from './quote.ts';
 import {
   writeParsedExpression,
@@ -78,45 +78,42 @@ import {
   type WindowExpression,
 } from './sql_ast.generated.ts';
 
-/** A piece of printed text: SQL as it is, or a parameter, by the identifier the tree gives it, numbered once the text is whole. */
-type Chunk = { readonly chunk: 'sql'; readonly sql: string } | { readonly chunk: 'parameter'; readonly identifier: string };
-
-/** Printed text: its SQL and parameters in the order it writes them, and what in the tree has no SQL. */
-interface Part {
-  readonly chunks: readonly Chunk[];
-  readonly missing: readonly string[];
-}
+/**
+ * Printed text, as a tree whose words are SQL as it is or parts: a parameter, by the identifier the tree gives it,
+ * numbered once the text is whole; no SQL here, and why; words in order; or a list, with a separator between each
+ * two of its items. A part holds the words it is made of, never a copy of their text, so text nested n deep is built
+ * in time linear in n, and `printedOf` reads the whole tree once.
+ */
+type Part =
+  | { readonly part: 'parameter'; readonly identifier: string }
+  | { readonly part: 'missing'; readonly why: string }
+  | { readonly part: 'phrase'; readonly words: readonly Word[] }
+  | { readonly part: 'list'; readonly items: NonEmpty<Word>; readonly separator: string };
 
 /** A piece of printed text: SQL written as it is, or a part already printed. */
 type Word = string | Part;
 
-const partOf = (word: Word): Part => (typeof word === 'string' ? { chunks: [{ chunk: 'sql', sql: word }], missing: [] } : word);
-
-/** Words in order, with `separator` between each two. */
-const joined = (words: readonly Word[], separator: string): Part => {
-  const parts = words.map(partOf);
-  const between: readonly Chunk[] = [{ chunk: 'sql', sql: separator }];
-  const gathered = gather(parts);
-  switch (gathered.gathered) {
-    case 'none':
-      return { chunks: [], missing: [] };
-    case 'some':
-      return {
-        chunks: [...gathered.items.first.chunks, ...gathered.items.rest.flatMap((part: Part) => [...between, ...part.chunks])],
-        missing: parts.flatMap((part) => part.missing),
-      };
-  }
-};
-
-const phrase = (...words: readonly Word[]): Part => joined(words, '');
+/** Words in order. */
+const phrase = (...words: readonly Word[]): Part => ({ part: 'phrase', words });
 
 const NOTHING = phrase();
 
+/** Words in order, with `separator` between each two. */
+const joined = (words: readonly Word[], separator: string): Part => {
+  const gathered = gather(words);
+  switch (gathered.gathered) {
+    case 'none':
+      return NOTHING;
+    case 'some':
+      return { part: 'list', items: gathered.items, separator };
+  }
+};
+
 /** No SQL here, and why: what in the tree DuckDB's parser never makes, and no text means the same as. */
-const missing = (why: string): Part => ({ chunks: [], missing: [why] });
+const missing = (why: string): Part => ({ part: 'missing', why });
 
 /** A parameter: written `$n` once the text is whole, and listed by its identifier. */
-const placeholder = (identifier: string): Part => ({ chunks: [{ chunk: 'parameter', identifier }], missing: [] });
+const placeholder = (identifier: string): Part => ({ part: 'parameter', identifier });
 
 const parenthesized = (inner: Word): Part => phrase('(', inner, ')');
 
@@ -128,40 +125,53 @@ export type Printed =
   | { readonly printed: 'sql'; readonly sql: string; readonly parameters: readonly string[] }
   | { readonly printed: 'no-sql'; readonly reasons: readonly [string, ...string[]] };
 
-/** Whole text: its SQL, each parameter numbered by where the text first writes it, and the identifiers in number order. */
-interface Numbered {
-  readonly sql: string;
-  readonly parameters: readonly string[];
-}
-
-const numberedOf = (chunks: readonly Chunk[]): Numbered => {
-  const numbers = new Map<string, number>();
+/**
+ * Whole text, read once in the order it is written: its SQL, each parameter numbered by where the text first writes
+ * it, with the identifiers in number order; or, where the tree holds anything with no SQL, each reason once, in the
+ * order the text meets them.
+ */
+const printedOf = (whole: Part): Printed => {
   const pieces: string[] = [];
-  for (const chunk of chunks) {
-    switch (chunk.chunk) {
-      case 'sql':
-        pieces.push(chunk.sql);
-        break;
+  const numbers = new Map<string, number>();
+  const reasons = new Set<string>();
+  const walk = (word: Word): void => {
+    if (typeof word === 'string') {
+      pieces.push(word);
+    } else {
+      walkPart(word);
+    }
+  };
+  const walkPart = (part: Part): void => {
+    switch (part.part) {
       case 'parameter':
-        pieces.push(`$${numbers.getOrInsert(chunk.identifier, numbers.size + 1)}`);
+        pieces.push(`$${numbers.getOrInsert(part.identifier, numbers.size + 1)}`);
+        break;
+      case 'missing':
+        reasons.add(part.why);
+        break;
+      case 'phrase':
+        for (const each of part.words) {
+          walk(each);
+        }
+        break;
+      case 'list':
+        walk(part.items.first);
+        for (const each of part.items.rest) {
+          pieces.push(part.separator);
+          walk(each);
+        }
         break;
     }
+  };
+  walk(whole);
+  const gathered = gather([...reasons]);
+  switch (gathered.gathered) {
+    case 'none':
+      return { printed: 'sql', sql: pieces.join(''), parameters: [...numbers.keys()] };
+    case 'some':
+      return { printed: 'no-sql', reasons: [gathered.items.first, ...gathered.items.rest] };
   }
-  return { sql: pieces.join(''), parameters: [...numbers.keys()] };
 };
-
-const printedOf = (part: Part): Printed =>
-  [...new Set(part.missing)].reduce<Printed>(
-    (sofar, reason) => {
-      switch (sofar.printed) {
-        case 'sql':
-          return { printed: 'no-sql', reasons: [reason] };
-        case 'no-sql':
-          return { printed: 'no-sql', reasons: [...sofar.reasons, reason] };
-      }
-    },
-    { printed: 'sql', ...numberedOf(part.chunks) },
-  );
 
 /** SQL a caller wrote (`mallard/unsafe`), by the one-part table name a tree reads it under. An empty map means none. */
 export type RawSources = ReadonlyMap<string, UnverifiedSql>;
