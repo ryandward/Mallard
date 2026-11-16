@@ -8,8 +8,8 @@
   },
   "scripts": {
     "typecheck": "tsc -p .",
-    "test": "vitest run --project unit && vitest run --project scale",
-    "test:scale": "vitest run --project scale",
+    "test": "vitest run --project unit && vitest run --project scale --reporter=verbose",
+    "test:scale": "vitest run --project scale --reporter=verbose",
     "test:drift": "vitest run --project drift",
     "test:e2e": "vitest run --project e2e",
     "generate": "node scripts/generate.ts"

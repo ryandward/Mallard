@@ -39,6 +39,13 @@ Every TypeScript file, library code included, is checked by L. The design follow
 - Data is never changed once made.
 - Nothing is read by position.
 
+Every pass over a query takes time linear in the query, and a standing rule holds it there. Reification, the
+verifier, the lowering, the printer, and `compile`, which runs all four, each have scale tests (`test/scale/`) on
+two queries: a select of one expression per column at the pan-cancer file's width, 20,532 columns (20,531 genes
+and the sample column), against a quarter of that width; and a chain of shared expressions forty deep, each
+reading the one before twice, against one ten deep. At four times the size, each takes at most five times as
+long. A pass that misses its bound is fixed in the pass.
+
 ### What TypeScript can verify, and the shape that follows
 
 L allows no casts, so every type Mallard claims must be one TypeScript can check. TypeScript cannot verify a
@@ -302,18 +309,19 @@ shared expression is computed in, and DuckDB runs the conjuncts of one filter in
 grouping whose items share an expression of its keys and aggregates becomes a SELECT of those keys and
 aggregates, with a projection above it that shares the expression like any other.
 
-The `test/scale/` suite times a pass at two sizes four times apart and holds it to linear growth: at four times
-the size, at most five times the time. It runs one file at a time, after the unit suite, so that nothing else
-shares the machine while it times. The verifier is timed there on a select of one expression per column, up to
-the pan-cancer width of 20,532 columns, and on a chain of shared expressions, up to forty deep.
+The `test/scale/` suite holds each pass to the standing rule of section 2. It runs one file at a time, after the
+unit suite, so that nothing else shares the machine while it times. A size is timed in batches of runs that take
+at least fifty milliseconds together; each of seven rounds times a batch of the smaller size and, right after
+it, a batch of the larger, and the growth is the median of the rounds' ratios, so a pause the machine takes falls
+in one round and is set aside. Each test notes both times and their ratio, which `npm run test:scale` prints.
 
 `print(statement, sources)` (`src/emit/print.ts`) writes the tree as text DuckDB parses back to the same tree.
 Each parameter is written `$n`, numbered from 1 by where the text first writes it, and `print` lists each
 identifier once, n-th. DuckDB binds `$n` to the n-th value whatever order its parser reads the text in, and a
 parameter written twice is one parameter, so a GROUP BY expression that holds one matches its copy in the select
-list; with a `?` for each copy, DuckDB sees two parameters and refuses the query. `emit(query)` (`src/ir/emit.ts`)
-runs reification, the verifier, lowering and printing, and returns the SQL with each `$n`'s value, or what
-refused it.
+list; with a `?` for each copy, DuckDB sees two parameters and refuses the query. The printer builds the text as
+a tree whose parts hold the parts inside them, never a copy of their text, and reads the tree once, in order,
+numbering each parameter where it first meets it, so text nested n deep prints in time linear in n.
 
 ## 7. Results
 
@@ -410,6 +418,8 @@ overloads and costs, every part citing the source it mirrors, and checked agains
 - **Negative type tests**: a source string is compiled with the TypeScript compiler API against the library
   and the expected diagnostic is asserted. No test switches the compiler off.
 - **Drift**: each generated module is regenerated from the engine and DuckDB's source, and compared.
+- **Scale** (`test/scale/`): every pass over a query is timed at two sizes four times apart and held to the
+  standing rule of section 2 (6.2).
 
 ## 12. Phases
 

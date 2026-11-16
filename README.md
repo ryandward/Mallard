@@ -67,17 +67,20 @@ tables, is an evaluator of the query itself over rows held in memory, in the tes
 
 - Done: the generators and their drift tests; the IR, reification and the verifier; the printer; the lowering,
   which fuses operators into as few SELECTs as SQL allows, computes an expression read twice once, and writes
-  text linear in the query however deep its sharing goes; and `compile` and `run` on that pipeline, which return
-  the rows an evaluator of the query computes, on 1,000 random queries.
-- Next: reification linear in width; the normal-form check; then the front-end laws, a generator for a
-  database's catalog, and windows and joins from the generated tables.
+  text linear in the query however deep its sharing goes; `compile` and `run` on that pipeline, which return
+  the rows an evaluator of the query computes, on 1,000 random queries; and every pass linear in the query's
+  width, up to the pan-cancer file's 20,532 columns, and in the depth of its sharing, held there by the scale
+  tests.
+- Next: the normal-form check; then the front-end laws, a generator for a database's catalog, and windows and
+  joins from the generated tables.
 
 ## Working on it
 
 Node 26 runs the TypeScript directly; `npm install` sets up the rest.
 
 - `npm test`: the unit project, including queries run on an in-memory DuckDB, then the scale project, which
-  holds each pass it times to linear growth, one file at a time (`npm run test:scale` alone).
+  holds each pass to linear growth, one file at a time, and prints what it measured (`npm run test:scale`
+  alone).
 - `npm run test:drift`: derives the slow modules again (casts, function effects, overload resolution), about
   four minutes.
 - `npm run test:e2e`: end to end on two CSV files read in place from `~/Downloads`.
