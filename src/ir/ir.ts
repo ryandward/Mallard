@@ -189,9 +189,6 @@ export const readsIn = (relations: readonly RelationBinding[], expressions: read
   ].flatMap(expressionsIn),
 });
 
-/** How many of some reads name one binding. */
-export const countIn = (reads: readonly string[], name: string): number => reads.filter((read) => read === name).length;
-
 /** A binding, and how many reads name it. */
 export interface Counted<B> {
   readonly binding: B;
