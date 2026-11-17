@@ -147,9 +147,9 @@ a millisecond.
   text linear in the query however deep its sharing goes; `compile` and `run` on that pipeline, which return
   the rows an evaluator of the query computes, on 1,000 random queries; and every pass linear in the query's
   width, up to the pan-cancer file's 20,532 columns, and in the depth of its sharing, held there by the scale
-  tests.
-- Next: the normal-form check; then the front-end laws, a generator for a database's catalog, and windows and
-  joins from the generated tables.
+  tests; and the normal form, checked on every query the differential and lowering tests compile.
+- Next: the front-end laws, a generator for a database's catalog, and windows and joins from the generated
+  tables.
 
 ## Working on it
 

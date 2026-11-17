@@ -295,7 +295,13 @@ by name over a subquery instead. A column, a parameter, and in a grouped SELECT 
 freely, since DuckDB binds each copy of a key or an aggregate to the one value it equals. So the text grows
 linearly along a chain of projections that each read a column twice. An order names a column by its alias. A
 grouping without keys is `GROUP BY ()`, one row even on no rows, whatever a projection fused into it later keeps.
-A relation read twice is a WITH entry, MATERIALIZED when its rows are not determined.
+A relation read twice is a WITH entry, MATERIALIZED when its rows are not determined. A column nothing reads is
+never written: the lowering keeps of each relation the columns something reads, from the statement's own columns
+down, and an order also keeps what it orders by, which ORDER BY names by alias. A projection none of whose
+columns is read is its input to its readers, and a grouping none of whose columns is read outputs a count of its
+rows. A filter writes a predicate the WHERE or HAVING it joins already holds only where evaluating it again could
+differ, which is a volatile one; and an aggregate copied into several items is computed once by DuckDB, so what
+it reads below counts as read once.
 
 An expression an operator reads twice is computed once, as a hidden column of a SELECT under the operator, which
 the operator reads by name and leaves out of its output; an expression read twice by another shared expression
@@ -410,7 +416,8 @@ overloads and costs, every part citing the source it mirrors, and checked agains
   memory (`test/harness/evaluate.ts`), apart from reification, lowering and DuckDB. The evaluator refuses by name
   what it does not evaluate, so a query that strays outside it fails rather than agreeing by accident. Rows are
   compared by column name, a DOUBLE within a relative tolerance and every other type exactly, since DuckDB adds a
-  sum in an order of its own (`test/harness/pipelines.ts`).
+  sum in an order of its own (`test/harness/pipelines.ts`). Each query's compiled form is also held to the
+  normal form of ARCHITECTURE.md, section 7 (`test/harness/normal.ts`).
 - **End to end** (`test/e2e/`, read in place from `~/Downloads`): the test's own setup loads each CSV file
   once into a table with one DuckDB statement, outside Mallard; the table's schema parses into Mallard's types
   and renders back to exactly what DuckDB's `DESCRIBE` prints, and a typed query over the table returns what

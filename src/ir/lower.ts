@@ -73,6 +73,7 @@ import {
   type Program,
   type RelationBinding,
   type RelationName,
+  type RelationOperation,
 } from './ir.ts';
 
 /**
@@ -955,9 +956,9 @@ const nonEmpty = <T>(items: readonly T[], at: RelationName): Result<NonEmpty<T>,
   }
 };
 
-/** A block's output cut back to the columns of the relation it computes, leaving out the hidden columns of the SELECTs under it. */
-const restricted = (block: Block, relation: Block, at: RelationName): Result<Block, LowerIssue> =>
-  map(nonEmpty(itemsOf(block.items).filter((item) => relation.named.has(item.name)), at), (items) => withItems(block, items));
+/** A block's output cut back to the columns its relation keeps, leaving out the hidden columns of the SELECTs under it and every column nothing reads. */
+const restricted = (block: Block, kept: ReadonlySet<string>, at: RelationName): Result<Block, LowerIssue> =>
+  map(nonEmpty(itemsOf(block.items).filter((item) => kept.has(item.name)), at), (items) => withItems(block, items));
 
 /** What an operator wrote over a block, and its written expressions, which decide whether it may fuse there. */
 interface Attempt<T> {
@@ -1098,12 +1099,12 @@ const repeatableAtom = (atom: Atom, lowering: Lowering): boolean => {
 };
 
 /** A filter's predicate runs on every row of its input: earlier filters have already removed theirs, and its own conjuncts run in no order DuckDB promises. */
-const filtered = (input: Block, predicate: Atom, at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
+const filtered = (input: Block, predicate: Atom, kept: ReadonlySet<string>, at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
   andThen(sharedUnder(input, [everyRow(predicate)], lowering, at), (shared) => {
     const reading: Lowering = { ...lowering, hoisted: shared.hoisted };
     return andThen(
       writtenOver(open(shared.block), (over) => map(atomWritten(predicate, rowsResolve(over), reading), (written) => ({ value: written.expression, written: [written] })), readsNone),
-      ({ block, value }) => restricted(conjoined(block, value, repeatableAtom(predicate, lowering)), input, at),
+      ({ block, value }) => restricted(conjoined(block, value, repeatableAtom(predicate, lowering)), kept, at),
     );
   });
 
@@ -1202,7 +1203,10 @@ const projectedOverGroups = (leaves: Block, items: readonly NamedAtom[], groups:
  * items share an expression of its groups, it groups into a SELECT of its keys and aggregates, and its items are a
  * projection above that.
  */
-const grouped = (input: Block, keys: readonly NamedAtom[], items: readonly NamedAtom[], at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
+/** The one column of a grouping none of whose items is read: a count of its rows, which reads nothing. */
+const rowsCounted = (name: string): Source => ({ name, write: () => ok({ expression: functionCall('count_star', [], false), shape: 'bound', reads: [] }) });
+
+const grouped = (input: Block, keys: readonly NamedAtom[], items: readonly NamedAtom[], unread: string, at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
   andThen(
     planOf(
       items.map((named) => everyRow(named.value)),
@@ -1217,7 +1221,7 @@ const grouped = (input: Block, keys: readonly NamedAtom[], items: readonly Named
           ? groupedOver(
               rows.block,
               keys,
-              items.map((named) => sourceOf(named, reading)),
+              items.length === 0 ? [rowsCounted(unread)] : items.map((named) => sourceOf(named, reading)),
               at,
               reading,
             )
@@ -1269,11 +1273,11 @@ const limitOf = (count: Limit, lowering: Lowering): Result<Nullable<ParsedExpres
 };
 
 /** ORDER BY and LIMIT, which close a block. */
-const closedBy = (input: Block, keys: readonly OrderAtom[], count: Limit, at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
+const closedBy = (input: Block, keys: readonly OrderAtom[], count: Limit, kept: ReadonlySet<string>, at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
   andThen(sharedUnder(input, keys.flatMap(orderRoots), lowering, at), (shared) => {
     const reading: Lowering = { ...lowering, hoisted: shared.hoisted };
     return andThen(writtenOver(open(shared.block), (over) => ordersAttempt(over, keys, reading), readsNone), ({ block, value }) =>
-      andThen(limitOf(count, lowering), (limit) => restricted({ ...block, closing: { closed: 'yes', orders: value, limit } }, input, at)),
+      andThen(limitOf(count, lowering), (limit) => restricted({ ...block, closing: { closed: 'yes', orders: value, limit } }, kept, at)),
     );
   });
 
@@ -1316,19 +1320,178 @@ const inputOf = (forms: Forms, name: RelationName): Result<Block, LowerIssue> =>
   }
 };
 
-const blockOf = (binding: RelationBinding, forms: Forms, lowering: Lowering): Result<Block, LowerIssue> => {
-  const operation = binding.operation;
+/** The columns of each relation that something reads. */
+type Live = ReadonlyMap<RelationName, ReadonlySet<string>>;
+
+const NOTHING_READ: ReadonlySet<string> = new Set();
+
+/** The input columns some atoms read, through the expressions they are computed from, each expression walked once. */
+const columnsReadIn = (atoms: readonly Atom[], expressions: ReadonlyMap<ExpressionName, ExpressionBinding>): readonly string[] => {
+  const columns = new Set<string>();
+  const walked = new Set<ExpressionName>();
+  const walk = (atom: Atom): void => {
+    switch (atom.atom) {
+      case 'column':
+        columns.add(atom.name);
+        break;
+      case 'key':
+      case 'param':
+        break;
+      case 'expression': {
+        const binding = seenIn(expressions, atom.name);
+        switch (binding.seen) {
+          case 'yes':
+            if (!walked.has(atom.name)) {
+              walked.add(atom.name);
+              for (const operand of atomsOfOperation(binding.binding.operation)) {
+                walk(operand);
+              }
+            }
+            break;
+          case 'no':
+            break;
+        }
+        break;
+      }
+    }
+  };
+  for (const atom of atoms) {
+    walk(atom);
+  }
+  return [...columns];
+};
+
+/**
+ * What a relation none of whose columns is read keeps: a projection, nothing, since its readers read its input in
+ * its place; a grouping, nothing, since it outputs a count of its rows (`grouped`); any other relation, its first
+ * column, since a SELECT outputs one at least.
+ */
+const keptUnread = (binding: RelationBinding): ReadonlySet<string> => {
+  switch (binding.operation.op) {
+    case 'select':
+    case 'group':
+      return NOTHING_READ;
+    case 'source':
+    case 'where':
+    case 'first-rows': {
+      const columns = gather(binding.columns);
+      switch (columns.gathered) {
+        case 'none':
+          return NOTHING_READ;
+        case 'some':
+          return new Set([columns.items.first.name]);
+      }
+    }
+  }
+};
+
+/** The columns an order keeps in its own output whether or not anything reads them: those its keys read, which ORDER BY names by alias. */
+const orderedBy = (operation: RelationOperation, expressions: ReadonlyMap<ExpressionName, ExpressionBinding>): readonly string[] => {
+  switch (operation.op) {
+    case 'first-rows':
+      return columnsReadIn(
+        itemsOf(operation.keys).map((key) => key.value),
+        expressions,
+      );
+    case 'source':
+    case 'where':
+    case 'select':
+    case 'group':
+      return [];
+  }
+};
+
+/** The columns a relation reads of the relation it reads. */
+interface Wanted {
+  readonly from: RelationName;
+  readonly names: readonly string[];
+}
+
+/** What a relation that keeps `kept` reads of its input: a filter and an order, what they pass on and what they test; a projection, what its live items read; a grouping, what its keys read, and what its live items read inside their aggregates. */
+const wantedBy = (operation: RelationOperation, kept: ReadonlySet<string>, expressions: ReadonlyMap<ExpressionName, ExpressionBinding>): readonly Wanted[] => {
   switch (operation.op) {
     case 'source':
-      return map(nonEmpty(binding.columns.map((column) => column.name), binding.name), (names) => readThrough(originTable(operation.source.origin, binding.name), names));
+      return [];
     case 'where':
-      return andThen(inputOf(forms, operation.from), (input) => filtered(input, operation.predicate, binding.name, lowering));
-    case 'select':
-      return andThen(inputOf(forms, operation.from), (input) => projected(input, operation.items, binding.name, lowering));
-    case 'group':
-      return andThen(inputOf(forms, operation.from), (input) => grouped(input, operation.keys, operation.items, binding.name, lowering));
+      return [{ from: operation.from, names: [...kept, ...columnsReadIn([operation.predicate], expressions)] }];
     case 'first-rows':
-      return andThen(inputOf(forms, operation.from), (input) => closedBy(input, itemsOf(operation.keys), operation.count, binding.name, lowering));
+      return [{ from: operation.from, names: [...kept, ...columnsReadIn(itemsOf(operation.keys).map((key) => key.value), expressions)] }];
+    case 'select':
+      return [{ from: operation.from, names: columnsReadIn(operation.items.filter((item) => kept.has(item.name)).map((item) => item.value), expressions) }];
+    case 'group':
+      return [{ from: operation.from, names: columnsReadIn([...operation.keys, ...operation.items.filter((item) => kept.has(item.name))].map((each) => each.value), expressions) }];
+  }
+};
+
+/**
+ * The columns of each relation that something reads, in one pass with readers first: every column of the relation
+ * the statement returns, and of each other relation, what its readers' live parts read (`wantedBy`). An item no one
+ * reads is dead: it is never lowered, and the sharing only it needed never happens.
+ */
+const liveOf = (program: Program, expressions: ReadonlyMap<ExpressionName, ExpressionBinding>): Live => {
+  const wanted = new Map(
+    program.relations.filter((binding) => binding.name === program.body.relation).map((binding): readonly [RelationName, ReadonlySet<string>] => [binding.name, new Set(binding.columns.map((column) => column.name))]),
+  );
+  const live = new Map<RelationName, ReadonlySet<string>>();
+  const wantedOf = (relation: RelationName): ReadonlySet<string> => {
+    const seen = seenIn(wanted, relation);
+    switch (seen.seen) {
+      case 'yes':
+        return seen.binding;
+      case 'no':
+        return NOTHING_READ;
+    }
+  };
+  for (const binding of program.relations.toReversed()) {
+    const needed = wantedOf(binding.name);
+    const kept = new Set([...(needed.size > 0 ? needed : keptUnread(binding)), ...orderedBy(binding.operation, expressions)]);
+    live.set(binding.name, kept);
+    for (const each of wantedBy(binding.operation, kept, expressions)) {
+      wanted.set(each.from, new Set([...wantedOf(each.from), ...each.names]));
+    }
+  }
+  return live;
+};
+
+/** The columns a relation keeps, none where `live` holds none for it. */
+const liveIn = (live: Live, name: RelationName): ReadonlySet<string> => {
+  const seen = seenIn(live, name);
+  switch (seen.seen) {
+    case 'yes':
+      return seen.binding;
+    case 'no':
+      return NOTHING_READ;
+  }
+};
+
+/** A relation lowered with only its live columns: a projection none of whose columns is read is the block it reads. */
+const blockOf = (binding: RelationBinding, forms: Forms, lowering: Lowering, live: Live): Result<Block, LowerIssue> => {
+  const operation = binding.operation;
+  const kept = liveIn(live, binding.name);
+  switch (operation.op) {
+    case 'source':
+      return map(nonEmpty(binding.columns.map((column) => column.name).filter((name) => kept.has(name)), binding.name), (names) => readThrough(originTable(operation.source.origin, binding.name), names));
+    case 'where':
+      return andThen(inputOf(forms, operation.from), (input) => filtered(input, operation.predicate, kept, binding.name, lowering));
+    case 'select': {
+      const items = operation.items.filter((item) => kept.has(item.name));
+      return items.length === 0 ? inputOf(forms, operation.from) : andThen(inputOf(forms, operation.from), (input) => projected(input, items, binding.name, lowering));
+    }
+    case 'group':
+      return andThen(inputOf(forms, operation.from), (input) => grouped(input, operation.keys, operation.items.filter((item) => kept.has(item.name)), unreadName(binding), binding.name, lowering));
+    case 'first-rows':
+      return andThen(inputOf(forms, operation.from), (input) => closedBy(input, itemsOf(operation.keys), operation.count, kept, binding.name, lowering));
+  }
+};
+
+/** The name a relation none of whose columns is read outputs its one column under: its first column's, or its own. */
+const unreadName = (binding: RelationBinding): string => {
+  const columns = gather(binding.columns);
+  switch (columns.gathered) {
+    case 'none':
+      return binding.name;
+    case 'some':
+      return columns.items.first.name;
   }
 };
 
@@ -1350,10 +1513,10 @@ const materializedOf = (binding: RelationBinding): CTEMaterialize => {
 const formOf = (binding: RelationBinding, block: Block): Form => (binding.uses > 1 ? { form: 'shared', name: binding.name, block, materialized: materializedOf(binding) } : { form: 'block', block });
 
 /** Every relation's form, made once, in one pass over the relations in order: each reads only earlier ones. */
-const formsOf = (program: Program, lowering: Lowering): Forms => {
+const formsOf = (program: Program, lowering: Lowering, live: Live): Forms => {
   const forms = new Map<RelationName, Result<Form, LowerIssue>>();
   for (const binding of program.relations) {
-    forms.set(binding.name, map(blockOf(binding, forms, lowering), (block) => formOf(binding, block)));
+    forms.set(binding.name, map(blockOf(binding, forms, lowering, live), (block) => formOf(binding, block)));
   }
   return forms;
 };
@@ -1391,7 +1554,7 @@ const bodyBlock = (program: Program, forms: Forms, lowering: Lowering): Result<B
     case 'rows':
       return inputOf(forms, body.relation);
     case 'ordered':
-      return andThen(inputOf(forms, body.relation), (input) => closedBy(input, itemsOf(body.keys), body.count, body.relation, lowering));
+      return andThen(inputOf(forms, body.relation), (input) => closedBy(input, itemsOf(body.keys), body.count, new Set(input.named.keys()), body.relation, lowering));
   }
 };
 
@@ -1488,7 +1651,7 @@ export const lower = (program: Program): Result<Lowered, LowerIssue> => {
     readers: readersOf(program),
     hoisted: new Map(),
   };
-  const forms = formsOf(program, lowering);
+  const forms = formsOf(program, lowering, liveOf(program, lowering.expressions));
   return andThen(entriesOf(program, forms), (entries) =>
     map(bodyBlock(program, forms, lowering), (block) => ({
       statement: { node: selectNodeOf(block, entries), named_param_map: [] },

@@ -21,6 +21,7 @@ import { NULL } from '../src/types/null.ts';
 import { andThen, map, ok, type Result } from '../src/types/result.ts';
 import { inOrder, withEngine } from './harness/engine.ts';
 import { rowOf, valuesOf, type Row, type Table } from './harness/evaluate.ts';
+import type { NormalIssue } from './harness/normal.ts';
 import { compared, type Compared } from './harness/pipelines.ts';
 import { doubling } from './harness/scale.ts';
 
@@ -120,7 +121,7 @@ const CASES: readonly Case[] = [
         return { d: multiply(shifted, shifted) };
       }),
     ),
-    sql: 'SELECT "t"."e1" * "t"."e1" AS "d" FROM (SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x", "t"."x" + $1 AS "e1" FROM "main"."observations" AS "t") AS "t"',
+    sql: 'SELECT "t"."e1" * "t"."e1" AS "d" FROM (SELECT "t"."x" AS "x", "t"."x" + $1 AS "e1" FROM "main"."observations" AS "t") AS "t"',
   },
   {
     name: 'an expression a filter reads twice is computed under it, and left out of its output',
@@ -140,7 +141,7 @@ const CASES: readonly Case[] = [
         return { a: next, b: multiply(next, one) };
       }),
     ),
-    sql: 'SELECT "t"."e1" AS "a", "t"."e1" * $1 AS "b" FROM (SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x", "t"."id" + $1 AS "e1" FROM "main"."observations" AS "t") AS "t"',
+    sql: 'SELECT "t"."e1" AS "a", "t"."e1" * $1 AS "b" FROM (SELECT "t"."id" AS "id", "t"."id" + $1 AS "e1" FROM "main"."observations" AS "t") AS "t"',
   },
   {
     name: 'an expression that can overflow stays at each read where every read of it is behind a COALESCE guard',
@@ -151,6 +152,16 @@ const CASES: readonly Case[] = [
       }),
     ),
     sql: 'SELECT COALESCE("t"."id", "t"."id" + $1 + ("t"."id" + $1)) AS "a" FROM "main"."observations" AS "t"',
+  },
+  {
+    name: 'an expression that cannot fail is computed once even where every read of it is behind a COALESCE guard',
+    query: ok(
+      select(OBSERVATIONS, (c) => {
+        const shifted = add(c('x'), double(1));
+        return { a: coalesce(c('x'), multiply(shifted, shifted)) };
+      }),
+    ),
+    sql: 'SELECT COALESCE("t"."x", "t"."e1" * "t"."e1") AS "a" FROM (SELECT "t"."x" AS "x", "t"."x" + $1 AS "e1" FROM "main"."observations" AS "t") AS "t"',
   },
   {
     name: 'a grouping whose items share an expression of its groups is a projection over a SELECT of its keys and aggregates',
@@ -210,6 +221,16 @@ const agreedIn = (both: Result<Compared, unknown>): boolean => {
   }
 };
 
+/** Each clause of the normal form a query's compiled form breaks, where the query was built. */
+const abnormalIn = (both: Result<Compared, unknown>): readonly NormalIssue[] => {
+  switch (both.result) {
+    case 'ok':
+      return both.value.normal;
+    case 'failed':
+      return [];
+  }
+};
+
 /** A query both ways, where it was built: compiled and run, and evaluated. */
 const bothOf = async (connection: DuckDBConnection, query: Result<AnyQuery, unknown>): Promise<Result<Compared, unknown>> => {
   switch (query.result) {
@@ -245,10 +266,11 @@ describe('block fusion', () => {
 
   it('writes text that grows by the same amount for each step of an expression that reads the one before twice', () => {
     // Names from e20 to e39 have two digits each, so every step from depth 20 to 40 writes the same text: a SELECT
-    // of the relation's three columns and one hidden column, `"t"."e20" + "t"."e20" AS "e21"`, over the one below. A
-    // hidden column is carried only up to the layer that reads it, so no layer carries the ones below it.
+    // of the one column of the relation the chain reads and one hidden column, `"t"."e20" + "t"."e20" AS "e21"`,
+    // over the one below. A hidden column is carried only up to the layer that reads it, so no layer carries the ones
+    // below it, and the two columns nothing reads are not read from the table at all.
     const growth = andThen(sharedLengthOf(20), (twenty) => andThen(sharedLengthOf(30), (thirty) => map(sharedLengthOf(40), (forty) => ({ first: thirty - twenty, second: forty - thirty }))));
-    expect(map(growth, (steps) => ({ even: steps.first === steps.second, perStep: steps.first / 10 }))).toEqual(ok({ even: true, perStep: 112 }));
+    expect(map(growth, (steps) => ({ even: steps.first === steps.second, perStep: steps.first / 10 }))).toEqual(ok({ even: true, perStep: 68 }));
   });
 
   it('writes text that grows by the same amount for each step of a chain that can overflow, read in a filter', () => {
@@ -265,5 +287,6 @@ describe('block fusion', () => {
     });
     expect(outcomes.map((each) => ({ name: each.name, ran: map(each.both, (both) => both.reference.ran) }))).toEqual(RUNS.map((each) => ({ name: each.name, ran: ok('rows') })));
     expect(outcomes.filter((each) => !agreedIn(each.both))).toEqual([]);
+    expect(outcomes.map((each) => ({ name: each.name, normal: abnormalIn(each.both) })).filter((each) => each.normal.length > 0)).toEqual([]);
   });
 });

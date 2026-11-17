@@ -19,6 +19,7 @@ import type { AnyColumnType } from '../../src/types/column.ts';
 import { typeKey } from '../../src/types/duck_type.ts';
 import { gather } from '../../src/types/result.ts';
 import { evaluate, type Row, type Table, type Unevaluated, type Value } from './evaluate.ts';
+import { normalIssues, type NormalIssue } from './normal.ts';
 
 /** A value as either way gives it: NULL, a number, an integer of 64 or 128 bits, text, a truth value, or anything else as its text. */
 type Cell =
@@ -234,11 +235,12 @@ const ransAgree = (reference: Ran, ir: Ran, order: Order, comparisons: ReadonlyM
   }
 };
 
-/** What one query came to each way, the evaluator's being the reference, and whether the two agree. */
+/** What one query came to each way, the evaluator's being the reference, whether the two agree, and each clause of the normal form its compiled form breaks. */
 export interface Compared {
   readonly reference: Ran;
   readonly ir: Ran;
   readonly agreed: boolean;
+  readonly normal: readonly NormalIssue[];
 }
 
 export const compared = async <S extends Schema, O extends Order, E extends Effect>(connection: DuckDBConnection, query: Query<S, never, O, E>, tables: readonly Table[]): Promise<Compared> => {
@@ -246,5 +248,5 @@ export const compared = async <S extends Schema, O extends Order, E extends Effe
   const compiled = compile(query);
   const reference = evaluated.result === 'ok' ? evaluatedRows(evaluated.value) : unevaluatedRan(evaluated.issues.first);
   const ir: Ran = compiled.result === 'ok' ? await ranOf(connection, compiled.value) : { ran: 'refused', issues: JSON.stringify(compiled.issues) };
-  return { reference, ir, agreed: ransAgree(reference, ir, query.order, comparisonsOf(query.output)) };
+  return { reference, ir, agreed: ransAgree(reference, ir, query.order, comparisonsOf(query.output)), normal: await normalIssues(connection, query) };
 };

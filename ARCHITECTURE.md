@@ -236,7 +236,10 @@ count, purity, determinism, effects and type. Each pass rewrites the IR, and the
 section 5 after it.
 
 1. **Dead bindings.** Remove every binding no result reaches. A SELECT has no side effects; the statements of
-   phase 3 keep theirs.
+   phase 3 keep theirs. (Amended in Step 3. A binding is dead also where only a dead column reads it: the
+   lowering keeps of each relation only the columns something reads, from the statement's own columns down, so
+   the items a later projection replaces are never written, and the sharing only they needed never happens. An
+   order also keeps the columns it orders by, which ORDER BY names by alias.)
 2. **Common subexpressions.** Merge structurally equal pure bindings, relations and expressions alike.
 3. **Linear inlining.** Substitute every binding used once into its consumer, whatever its purity: it is
    evaluated once either way.
@@ -294,7 +297,11 @@ over a new block, since DuckDB refuses a parameter in GROUP BY. A grouping witho
 grouping set with nothing in it: it is one row even on no rows, and stays an aggregate whatever a projection
 fused into it later keeps.
 
-**The normal form,** checked by a test on every compiled query:
+**The normal form,** checked on every query the differential and lowering tests compile
+(`test/harness/normal.ts`), apart from the lowering: the check applies the block algebra again to the tree, and
+two adjacent blocks would fuse when every operator the outer one holds could fuse into the inner one. It sees no
+types, so of an expression computed twice in one block it tests only that every copy is behind a guard; that one
+which cannot fail is computed once even there is pinned in `test/lower.test.ts`.
 
 - every binding is used;
 - every WITH entry is read at least twice;
