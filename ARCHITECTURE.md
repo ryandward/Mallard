@@ -263,10 +263,13 @@ section 5 after it.
    reader, so the text stays linear however deep the sharing goes. (Amended in Step 3. A column of the relation
    is carried the same way: a projection's or a grouping's blocks carry it only as far as the block that last
    reads it, while a filter and an order, which pass every column on, carry each up to themselves. Before, every
-   column of the relation rode up through every block.) Hoisting evaluates the expression on every
-   row, and one guarded by a CASE branch or by a later `coalesce` argument must not run where its guard fails. So
-   a pure expression is hoisted when it is total (no probed effects), or when one of its reads already runs on
-   every row, which evaluates it there anyway; one that can fail and is read only behind guards stays at each
+   column of the relation rode up through every block. A block that would name most of the columns of the block
+   below it writes `*` instead, which passes them all on, where the columns `*` would carry unread are fewer than
+   those it would name; so a filter of a wide table over shared expressions many blocks deep writes each block's
+   own expressions alone, and not the table's columns again at each one.) Hoisting evaluates the expression on
+   every row, and one guarded by a CASE branch or by a later `coalesce` argument must not run where its guard
+   fails. So a pure expression is hoisted when it is total (no probed effects), or when one of its reads already
+   runs on every row, which evaluates it there anyway; one that can fail and is read only behind guards stays at each
    read, and being pure, its copies agree. A filter is not a guard: what an earlier filter rejected is already
    gone from the block a hoisted expression is computed in, and DuckDB evaluates the conjuncts of one filter in
    an order its adaptive filter changes as it runs, so no conjunct is sure to run only where another held. A

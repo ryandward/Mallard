@@ -41,9 +41,11 @@ Every TypeScript file, library code included, is checked by L. The design follow
 
 Every pass over a query takes time linear in the query, and a standing rule holds it there. Reification, the
 verifier, the lowering, the printer, and `compile`, which runs all four, each have scale tests (`test/scale/`) on
-two queries: a select of one expression per column at the pan-cancer file's width, 20,532 columns (20,531 genes
-and the sample column), against a quarter of that width; and a chain of shared expressions forty deep, each
-reading the one before twice, against one ten deep. At four times the size, each takes at most five times as
+three queries: a select of one expression per column at the pan-cancer file's width, 20,532 columns (20,531 genes
+and the sample column), against a quarter of that width; a chain of shared expressions forty deep, each reading
+the one before twice, against one ten deep; and such a chain filtering a table, forty deep at the full width
+against ten deep at a quarter of it, which grows the query four times in both at once, so that a pass whose cost
+is the product of width and depth misses its bound. At four times the size, each takes at most five times as
 long. A pass that misses its bound is fixed in the pass.
 
 ### What TypeScript can verify, and the shape that follows
@@ -308,15 +310,18 @@ the operator reads by name and leaves out of its output; an expression read twic
 is computed one SELECT further down, and every column, hidden or of the relation, is carried up only as far as
 its last reader, so the text grows linearly however deep the sharing goes. A filter and an order pass every
 column of their input on, and so read each up to themselves; a projection and a grouping read only what their own
-items read, and a column only a shared expression reads stops at the SELECT that computes it. Moving an
-expression under its readers evaluates it on every row, so it moves only where that changes nothing: where it
-cannot fail, or where one of its reads already runs on every row. A read behind a COALESCE operand after the
-first runs only where the operands before it are NULL; an expression that can fail and is read only there stays
-at each read, and a volatile one read there is an issue (`shared-across-guard`). A filter guards nothing: what an
-earlier filter rejected is gone from the SELECT a shared expression is computed in, and DuckDB runs the
-conjuncts of one filter in no order it promises. A grouping whose items share an expression of its keys and
-aggregates becomes a SELECT of those keys and aggregates, with a projection above it that shares the expression
-like any other.
+items read, and a column only a shared expression reads stops at the SELECT that computes it. A SELECT that reads
+another as its subquery writes `*` where the columns `*` would carry that nothing above reads are fewer than the
+columns it would name, and DuckDB drops those unread ones when it plans the query: so a filter of a wide table
+over shared expressions many SELECTs deep writes each SELECT's own expressions alone, and names the table's
+columns once, in its own SELECT, which outputs exactly the relation's columns. Moving an expression under its
+readers evaluates it on every row, so it moves only where that changes nothing: where it cannot fail, or where
+one of its reads already runs on every row. A read behind a COALESCE operand after the first runs only where the
+operands before it are NULL; an expression that can fail and is read only there stays at each read, and a
+volatile one read there is an issue (`shared-across-guard`). A filter guards nothing: what an earlier filter
+rejected is gone from the SELECT a shared expression is computed in, and DuckDB runs the conjuncts of one filter
+in no order it promises. A grouping whose items share an expression of its keys and aggregates becomes a SELECT
+of those keys and aggregates, with a projection above it that shares the expression like any other.
 
 The `test/scale/` suite holds each pass to the standing rule of section 2. It runs one file at a time, after the
 unit suite, so that nothing else shares the machine while it times. A size is timed in batches of runs that take

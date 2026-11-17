@@ -836,20 +836,56 @@ type Grouping = { readonly grouped: 'no' } | { readonly grouped: 'yes'; readonly
 /** A SELECT's ORDER BY and LIMIT, which close it: nothing after them fuses into it. */
 type Closing = { readonly closed: 'no' } | { readonly closed: 'yes'; readonly orders: readonly OrderByNode[]; readonly limit: Nullable<ParsedExpression> };
 
-/** A SELECT being built: what it reads, its clauses so far, and its output columns, in order and by name. */
+/**
+ * A SELECT's output columns: its items, in order; or every column of the SELECT it reads as its subquery, written
+ * `*`, then its items. A `*` passes on whatever the subquery outputs, read above it or not, and DuckDB drops a
+ * column nothing reads when it plans the query: it is how a SELECT that passes on most of the columns below it
+ * writes them without naming each one again.
+ */
+type SelectList = { readonly list: 'items'; readonly items: NonEmpty<Item> } | { readonly list: 'star'; readonly below: Block; readonly items: readonly Item[] };
+
+/** A SELECT being built: what it reads, its clauses so far, its output columns, its own items by name, and how many columns it outputs. */
 interface Block {
   readonly from: TableRef;
   readonly where: readonly ParsedExpression[];
   readonly grouping: Grouping;
   readonly having: readonly ParsedExpression[];
-  readonly items: NonEmpty<Item>;
+  readonly list: SelectList;
   readonly named: ReadonlyMap<string, Item>;
+  readonly width: number;
   readonly closing: Closing;
 }
 
-const namedOf = (items: NonEmpty<Item>): ReadonlyMap<string, Item> => new Map(itemsOf(items).map((item) => [item.name, item]));
+const namedOf = (items: readonly Item[]): ReadonlyMap<string, Item> => new Map(items.map((item) => [item.name, item]));
 
-const withItems = (block: Block, items: NonEmpty<Item>): Block => ({ ...block, items, named: namedOf(items) });
+/** A block whose output is `items`, in place of what it output before. */
+const withItems = (block: Block, items: NonEmpty<Item>): Block => ({ ...block, list: { list: 'items', items }, named: namedOf(itemsOf(items)), width: 1 + items.rest.length });
+
+/** A block that reads `below` as its subquery, outputting every column of it by `*`, then `items`. */
+const withPassedOn = (block: Block, below: Block, items: readonly Item[]): Block => ({ ...block, list: { list: 'star', below, items }, named: namedOf(items), width: below.width + items.length });
+
+/** The items a block writes itself, besides what its `*` passes on. */
+const ownItems = (list: SelectList): readonly Item[] => {
+  switch (list.list) {
+    case 'items':
+      return itemsOf(list.items);
+    case 'star':
+      return list.items;
+  }
+};
+
+/** The blocks whose items a block outputs, through each `*` down to the first block that names its columns, deepest first. */
+const passingOf = (block: Block): readonly Block[] => {
+  switch (block.list.list) {
+    case 'items':
+      return [block];
+    case 'star':
+      return [...passingOf(block.list.below), block];
+  }
+};
+
+/** Every column a block outputs, in order: what its `*` passes on, then its own items. */
+const outputNames = (block: Block): readonly string[] => passingOf(block).flatMap((each) => ownItems(each.list).map((item) => item.name));
 
 const tableNamed = (path: readonly string[]): TableRef => ({ type: 'BASE_TABLE', alias: ROW, column_name_alias: [], qualified_name: { path } });
 
@@ -858,7 +894,7 @@ const readItem = (name: string): Item => ({ name, expression: columnOf(name), sh
 /** A block that reads `from` and outputs each of its columns as it is. */
 const readThrough = (from: TableRef, names: NonEmpty<string>): Block => {
   const items = { first: readItem(names.first), rest: names.rest.map(readItem) };
-  return { from, where: [], grouping: { grouped: 'no' }, having: [], items, named: namedOf(items), closing: { closed: 'no' } };
+  return { from, where: [], grouping: { grouped: 'no' }, having: [], list: { list: 'items', items }, named: namedOf(itemsOf(items)), width: 1 + items.rest.length, closing: { closed: 'no' } };
 };
 
 /** The reads a copy of an item counts: one for an item computed again wherever it is copied, none for any other. */
@@ -873,14 +909,24 @@ const readsOfCopy = (item: Item): readonly Read[] => {
   }
 };
 
-/** A column of a block, as the block computes it. */
+/** A column of a block, as the block computes it: an item of its own, or a column its `*` passes on, read as it is. */
 const itemNamed = (block: Block, name: string): Result<Item, LowerIssue> => {
   const seen = seenIn(block.named, name);
   switch (seen.seen) {
     case 'no':
-      return failed({ issue: 'unbound-column', column: name });
+      return passedOn(block.list, name);
     case 'yes':
       return ok(seen.binding);
+  }
+};
+
+/** A column a block passes on from its subquery by `*`, which it reads as it is; none, where it names its columns. */
+const passedOn = (list: SelectList, name: string): Result<Item, LowerIssue> => {
+  switch (list.list) {
+    case 'items':
+      return failed({ issue: 'unbound-column', column: name });
+    case 'star':
+      return ok(readItem(name));
   }
 };
 
@@ -968,13 +1014,27 @@ const groupByOf = (grouping: Grouping): GroupBy => {
   }
 };
 
+/** `*` alone: every column of what a SELECT reads. */
+const STAR: ParsedExpression = { class: 'STAR', alias: '', relation_name: '', columns: false, expr: { present: 'no' } };
+
+const aliasedItem = (item: Item): ParsedExpression => aliased(item.expression, item.name);
+
+const selectListOf = (list: SelectList): readonly [ParsedExpression, ...ParsedExpression[]] => {
+  switch (list.list) {
+    case 'items':
+      return [aliasedItem(list.items.first), ...list.items.rest.map(aliasedItem)];
+    case 'star':
+      return [STAR, ...list.items.map(aliasedItem)];
+  }
+};
+
 const selectNodeOf = (block: Block, entries: readonly Entry<CommonTableExpressionInfo>[]): SelectNode => {
   const groupBy = groupByOf(block.grouping);
   return {
     type: 'SELECT_NODE',
     modifiers: modifiersOf(block.closing),
     cte_map: { map: entries },
-    select_list: [aliased(block.items.first.expression, block.items.first.name), ...block.items.rest.map((item) => aliased(item.expression, item.name))],
+    select_list: selectListOf(block.list),
     from_table: block.from,
     where_clause: conjunctionOfAll(block.where),
     group_expressions: groupBy.expressions,
@@ -985,10 +1045,17 @@ const selectNodeOf = (block: Block, entries: readonly Entry<CommonTableExpressio
   };
 };
 
-const namesOf = (block: Block): NonEmpty<string> => ({ first: block.items.first.name, rest: block.items.rest.map((item) => item.name) });
-
-/** A block read by the next one as a subquery in FROM: the next block starts over its output columns. */
-const wrapped = (block: Block): Block => readThrough({ type: 'SUBQUERY', alias: ROW, subquery: { node: selectNodeOf(block, []), named_param_map: [] }, column_name_alias: [] }, namesOf(block));
+/** A block read by the next one as a subquery in FROM: the next block starts over its output columns, every one passed on by `*`. */
+const wrapped = (block: Block): Block => ({
+  from: { type: 'SUBQUERY', alias: ROW, subquery: { node: selectNodeOf(block, []), named_param_map: [] }, column_name_alias: [] },
+  where: [],
+  grouping: { grouped: 'no' },
+  having: [],
+  list: { list: 'star', below: block, items: [] },
+  named: new Map(),
+  width: block.width,
+  closing: { closed: 'no' },
+});
 
 /** A block an operator may add a clause to: wrapped when ORDER BY or LIMIT closed it. */
 const open = (block: Block): Block => {
@@ -1021,9 +1088,16 @@ const nonEmpty = <T>(items: readonly T[], at: RelationName): Result<NonEmpty<T>,
   }
 };
 
-/** A block's output cut back to the columns its relation keeps, leaving out the hidden columns of the SELECTs under it and every column nothing reads. */
-const restricted = (block: Block, kept: ReadonlySet<string>, at: RelationName): Result<Block, LowerIssue> =>
-  map(nonEmpty(itemsOf(block.items).filter((item) => kept.has(item.name)), at), (items) => withItems(block, items));
+/**
+ * A block's output cut back to the columns its relation keeps, leaving out the hidden columns of the SELECTs under
+ * it and every column nothing reads: named one by one, unless the block outputs exactly those already.
+ */
+const restricted = (block: Block, kept: ReadonlySet<string>, at: RelationName): Result<Block, LowerIssue> => {
+  const names = outputNames(block);
+  return names.every((name) => kept.has(name))
+    ? ok(block)
+    : andThen(all(names.filter((name) => kept.has(name)).map((name) => itemNamed(block, name))), (items) => map(nonEmpty(items, at), (listed) => withItems(block, listed)));
+};
 
 /** What an operator wrote over a block, and its written expressions, which decide whether it may fuse there. */
 interface Attempt<T> {
@@ -1084,39 +1158,103 @@ type Passes = 'every-column' | 'what-it-reads';
 const baseTopsOf = (block: Block, plan: Plan, passes: Passes): ReadonlyMap<string, number> => {
   switch (passes) {
     case 'every-column':
-      return new Map([...plan.reads, ...itemsOf(block.items).map((item): readonly [string, number] => [item.name, UNBOUNDED])]);
+      return new Map([...plan.reads, ...outputNames(block).map((name): readonly [string, number] => [name, UNBOUNDED])]);
     case 'what-it-reads':
       return plan.reads;
   }
 };
 
-/** The output columns of the layer below that this layer carries, read through as they are. */
-const passThrough = (block: Block, layer: number, tops: ReadonlyMap<string, number>): readonly Source[] =>
-  itemsOf(block.items)
-    .filter((item) => carried(item.name, layer, tops))
-    .map((item): Source => ({ name: item.name, write: (resolve) => resolve.column(item.name) }));
+/** A column of the SELECT below that a layer carries, read through as it is. */
+const passedThrough = (name: string): Source => ({ name, write: (resolve) => resolve.column(name) });
 
-/** One layer of a plan: its number, and the shared expressions computed in it. */
+/** One layer of a plan: its number, its shared expressions, and how many columns of the SELECT below it carries up. */
 interface Layer {
   readonly layer: number;
   readonly members: readonly Planned[];
+  readonly carries: number;
 }
 
-/** The layers of a plan, lowest first. */
-const layersOf = (plan: Plan): readonly Layer[] =>
-  Array.from(Map.groupBy(plan.hoisted, (each) => each.layer), ([layer, members]): Layer => ({ layer, members })).toSorted((lower, higher) => lower.layer - higher.layer);
+/** How many columns a layer drops: those whose readers stop at it. */
+const droppedBy = (stopping: Seen<readonly number[]>): number => {
+  switch (stopping.seen) {
+    case 'yes':
+      return stopping.binding.length;
+    case 'no':
+      return 0;
+  }
+};
+
+/**
+ * The layers of a plan, lowest first, each with how many columns of the SELECT below it it carries up: of those
+ * below it, every one some layer above it, or the operator, still reads. A column is below a layer from where it is
+ * made, the block under the layers or a lower layer, until the highest layer that reads it, so the count follows
+ * from what each layer makes and where each column's readers stop, without reading the columns themselves: the
+ * first layer drops what nothing reads or only it reads, and each later one what only it reads.
+ */
+const layersOf = (plan: Plan, base: Block, tops: ReadonlyMap<string, number>): readonly Layer[] => {
+  const stops = Map.groupBy(tops.values(), (top) => top);
+  const droppedFirst = outputNames(base).filter((name) => !carried(name, 1, tops)).length;
+  return Array.from(Map.groupBy(plan.hoisted, (each) => each.layer), ([layer, members]) => ({ layer, members }))
+    .toSorted((lower, higher) => lower.layer - higher.layer)
+    .reduce<{ readonly below: number; readonly layers: readonly Layer[] }>(
+      (sofar, each) => {
+        const carries = sofar.below - (each.layer === 1 ? droppedFirst : droppedBy(seenIn(stops, each.layer)));
+        return { below: carries + each.members.length, layers: [...sofar.layers, { ...each, carries }] };
+      },
+      { below: base.width, layers: [] },
+    ).layers;
+};
+
+/**
+ * A layer that fuses into the SELECT below it: what that SELECT computes and a layer above still reads, carried, and
+ * the layer's shared expressions, written over it; where that SELECT passes columns on by `*`, it still does.
+ */
+const fusedLayer = (opened: Block, items: readonly Item[], at: RelationName): Result<Block, LowerIssue> => {
+  switch (opened.list.list) {
+    case 'items':
+      return map(nonEmpty(items, at), (listed) => withItems(opened, listed));
+    case 'star':
+      return ok(withPassedOn(opened, opened.list.below, items));
+  }
+};
+
+/**
+ * A layer over the SELECT below it as a subquery. It writes `*` where the columns `*` would carry that nothing above
+ * reads are fewer than those it would name, and names the columns it carries otherwise: so a layer under an
+ * operator that passes on every column of a wide table writes its own expressions alone, and one under an operator
+ * that reads a few of them carries no more than those.
+ */
+const wrappedLayer = (opened: Block, layer: Layer, members: readonly Source[], tops: ReadonlyMap<string, number>, resolveOf: (block: Block) => Resolve, at: RelationName): Result<Block, LowerIssue> => {
+  const over = wrapped(opened);
+  return opened.width - layer.carries < layer.carries
+    ? map(itemsAttempt(members, resolveOf(over)), (attempt) => withPassedOn(over, opened, attempt.value))
+    : andThen(
+        itemsAttempt(
+          [
+            ...outputNames(opened)
+              .filter((name) => carried(name, layer.layer, tops))
+              .map(passedThrough),
+            ...members,
+          ],
+          resolveOf(over),
+        ),
+        (attempt) => map(nonEmpty(attempt.value, at), (listed) => withItems(over, listed)),
+      );
+};
 
 /**
  * One layer: what the layers above still read, carried through, and this layer's shared expressions, each written
- * over the layers below it.
+ * over the layers below it, fused into the SELECT below where nothing is computed twice.
  */
 const layerOver = (below: Block, layer: Layer, tops: ReadonlyMap<string, number>, resolveOf: (block: Block) => Resolve, reading: Lowering, at: RelationName): Result<Block, LowerIssue> => {
   const opened = open(below);
-  const sources: readonly Source[] = [
-    ...passThrough(opened, layer.layer, tops),
-    ...layer.members.map((member): Source => ({ name: member.column, write: (resolve) => operationWritten(member.binding.operation, resolve, reading) })),
-  ];
-  return andThen(writtenOver(opened, (over) => itemsAttempt(sources, resolveOf(over)), readsOnce), ({ block, value }) => map(nonEmpty(value, at), (items) => withItems(block, items)));
+  const members = layer.members.map((member): Source => ({ name: member.column, write: (resolve) => operationWritten(member.binding.operation, resolve, reading) }));
+  const kept = ownItems(opened.list)
+    .filter((item) => carried(item.name, layer.layer, tops))
+    .map((item) => passedThrough(item.name));
+  return andThen(itemsAttempt([...kept, ...members], resolveOf(opened)), (fused) =>
+    readsOnce(fused) ? fusedLayer(opened, fused.value, at) : wrappedLayer(opened, layer, members, tops, resolveOf, at),
+  );
 };
 
 /**
@@ -1129,14 +1267,14 @@ const layered = (base: Layered, plan: Plan, passes: Passes, resolveOf: (block: B
   const reading: Lowering = { ...lowering, hoisted };
   const tops = new Map([...baseTopsOf(base.block, plan, passes), ...plan.hoisted.map((each): readonly [string, number] => [each.column, each.top])]);
   return map(
-    layersOf(plan).reduce<Result<Block, LowerIssue>>((built, layer) => andThen(built, (below) => layerOver(below, layer, tops, resolveOf, reading, at)), ok(base.block)),
+    layersOf(plan, base.block, tops).reduce<Result<Block, LowerIssue>>((built, layer) => andThen(built, (below) => layerOver(below, layer, tops, resolveOf, reading, at)), ok(base.block)),
     (block): Layered => ({ block, hoisted }),
   );
 };
 
 /** An operator's shared expressions, computed in layers over its input, which it reads row by row. */
 const sharedUnder = (input: Block, roots: readonly Root[], passes: Passes, lowering: Lowering, at: RelationName): Result<Layered, LowerIssue> =>
-  andThen(roots.length === 0 ? ok(UNSHARED) : planOf(roots, 'rows', new Set(input.named.keys()), lowering), (plan) => layered({ block: input, hoisted: new Map() }, plan, passes, rowsResolve, lowering, at));
+  andThen(roots.length === 0 ? ok(UNSHARED) : planOf(roots, 'rows', new Set(outputNames(input)), lowering), (plan) => layered({ block: input, hoisted: new Map() }, plan, passes, rowsResolve, lowering, at));
 
 /**
  * A clause's conjuncts with a predicate added, unless the clause already holds it and evaluating it again gives the
@@ -1378,12 +1516,12 @@ type Form =
   | { readonly form: 'shared'; readonly name: RelationName; readonly block: Block; readonly materialized: CTEMaterialize };
 
 /** The block a relation reading a lowered relation starts from. */
-const blockToRead = (form: Form): Block => {
+const blockToRead = (form: Form): Result<Block, LowerIssue> => {
   switch (form.form) {
     case 'block':
-      return form.block;
+      return ok(form.block);
     case 'shared':
-      return readThrough(tableNamed([form.name]), namesOf(form.block));
+      return map(nonEmpty(outputNames(form.block), form.name), (names) => readThrough(tableNamed([form.name]), names));
   }
 };
 
@@ -1395,7 +1533,7 @@ const inputOf = (forms: Forms, name: RelationName): Result<Block, LowerIssue> =>
     case 'no':
       return failed({ issue: 'unbound-relation', name });
     case 'yes':
-      return map(seen.binding, blockToRead);
+      return andThen(seen.binding, blockToRead);
   }
 };
 
@@ -1633,7 +1771,7 @@ const bodyBlock = (program: Program, forms: Forms, lowering: Lowering): Result<B
     case 'rows':
       return inputOf(forms, body.relation);
     case 'ordered':
-      return andThen(inputOf(forms, body.relation), (input) => closedBy(input, itemsOf(body.keys), body.count, new Set(input.named.keys()), body.relation, lowering));
+      return andThen(inputOf(forms, body.relation), (input) => closedBy(input, itemsOf(body.keys), body.count, new Set(outputNames(input)), body.relation, lowering));
   }
 };
 

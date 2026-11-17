@@ -1,6 +1,7 @@
 /**
  * Queries at scale, for the tests that bound how a pass's time grows: a table of any width, a select of one
- * expression over each of its columns, and a chain of expressions that each read the one before twice.
+ * expression over each of its columns, a chain of expressions that each read the one before twice, and such a
+ * chain filtering a table of any width.
  *
  * A run is timed in batches of enough runs to take fifty milliseconds together, so a short run is not lost in the
  * timer's grain and a collection the runtime makes is spread over many runs. Seven rounds each time a batch of the
@@ -8,8 +9,8 @@
  * two batches of a round share whatever the machine is doing then, and the median sets aside a round that a pause
  * fell into.
  */
-import { add, double, type ScalarExpr } from '../../src/ast/ops.ts';
-import { select, table, type Query, type Relation } from '../../src/ast/relation.ts';
+import { add, double, gt, type ScalarExpr } from '../../src/ast/ops.ts';
+import { select, table, where, type Query, type Relation } from '../../src/ast/relation.ts';
 import type { Effect } from '../../src/types/axes.ts';
 import { column, type ScalarColumnType } from '../../src/types/column.ts';
 
@@ -50,6 +51,12 @@ export const doubling = <O>(start: ScalarExpr<'DOUBLE', 'nullable', 'row', O, ne
 
 /** A select of one column, computed by a chain of `depth` shared expressions over a table of one column. */
 export const sharedChain = (depth: number): Query<Wide, never, 'unordered', Effect> => select(wideTable(1), (c) => ({ c0: doubling(c('c0'), depth) }));
+
+/**
+ * A filter of a table `width` columns wide by a chain of `depth` shared expressions over its first column. A filter
+ * passes every column of the table on, so each SELECT that computes a step of the chain carries them all.
+ */
+export const filteredChain = (width: number, depth: number): Query<Wide, never, 'unordered', Effect> => where(wideTable(width), (c) => gt(doubling(c('c0'), depth), double(0)));
 
 /** The milliseconds `runs` runs of some work take together. */
 const elapsed = (work: () => void, runs: number): number => {

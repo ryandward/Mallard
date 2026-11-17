@@ -143,9 +143,9 @@ a millisecond.
 - Done: the generators and their drift tests; the IR, reification and the verifier; the printer; the lowering,
   which fuses operators into as few SELECTs as SQL allows, computes an expression read twice once, and writes
   text linear in the query however deep its sharing goes; `compile` and `run` on that pipeline, which return
-  the rows an evaluator of the query computes, on 1,000 random queries; and every pass linear in the query's
-  width, up to the pan-cancer file's 20,532 columns, and in the depth of its sharing, held there by the scale
-  tests; and the normal form, checked on every query the differential and lowering tests compile.
+  the rows an evaluator of the query computes, on 1,000 random queries; every pass linear in the query's width,
+  up to the pan-cancer file's 20,532 columns, in the depth of its sharing, and in both at once, held there by the
+  scale tests; and the normal form, checked on every query the differential and lowering tests compile.
 - Next: the front-end laws, a generator for a database's catalog, and windows and joins from the generated
   tables.
 

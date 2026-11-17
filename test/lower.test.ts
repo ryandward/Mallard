@@ -82,9 +82,9 @@ const CASES: readonly Case[] = [
     sql: 'SELECT "t"."s" * "t"."s" AS "d" FROM (SELECT "t"."x" + $1 AS "s" FROM "main"."observations" AS "t") AS "t"',
   },
   {
-    name: 'a filter on a computed column reads it by name over a subquery',
+    name: 'a filter on a computed column reads it by name over a subquery, and passes every column on by *',
     query: ok(where(select(OBSERVATIONS, (c) => ({ s: add(c('x'), double(1)) })), (c) => gt(c('s'), double(0)))),
-    sql: 'SELECT "t"."s" AS "s" FROM (SELECT "t"."x" + $1 AS "s" FROM "main"."observations" AS "t") AS "t" WHERE "t"."s" > $2',
+    sql: 'SELECT * FROM (SELECT "t"."x" + $1 AS "s" FROM "main"."observations" AS "t") AS "t" WHERE "t"."s" > $2',
   },
   {
     name: 'a filter on an aggregate is a HAVING conjunct',
@@ -178,9 +178,9 @@ const CASES: readonly Case[] = [
     sql: 'SELECT "t"."region" AS "region", "t"."e2" AS "a", "t"."e2" * "t"."e2" AS "b" FROM (SELECT "t"."region" AS "region", "avg"("t"."x") + $1 AS "e2" FROM "main"."observations" AS "t" GROUP BY "t"."region") AS "t"',
   },
   {
-    name: 'a filter after the first rows reads them over a subquery',
+    name: 'a filter after the first rows reads them over a subquery, and passes every column on by *',
     query: map(limit(byId(OBSERVATIONS), 3n), (firstRows) => where(unordered(firstRows), (c) => isNotNull(c('x')))),
-    sql: 'SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x" FROM (SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x" FROM "main"."observations" AS "t" ORDER BY "id" ASC NULLS LAST LIMIT $1) AS "t" WHERE "t"."x" IS NOT NULL',
+    sql: 'SELECT * FROM (SELECT "t"."id" AS "id", "t"."region" AS "region", "t"."x" AS "x" FROM "main"."observations" AS "t" ORDER BY "id" ASC NULLS LAST LIMIT $1) AS "t" WHERE "t"."x" IS NOT NULL',
   },
 ];
 
@@ -273,11 +273,14 @@ describe('block fusion', () => {
     expect(map(growth, (steps) => ({ even: steps.first === steps.second, perStep: steps.first / 10 }))).toEqual(ok({ even: true, perStep: 52 }));
   });
 
-  it('writes text that grows by the same amount for each step of a chain that can overflow, read in a filter', () => {
-    // A filter guards nothing, so each product is computed once, under the filter, though it can overflow: each step
-    // is a SELECT of the relation's three columns and one hidden column, `"t"."e20" * "t"."e20" AS "e21"`.
+  it('writes text that grows by the same amount for every ten steps of a chain that can overflow, read in a filter', () => {
+    // A filter guards nothing, so each product is computed once, under the filter, though it can overflow. A filter
+    // passes on the relation's three columns, so every step carries them up: it writes `*` and its own product,
+    // `"t"."e20" * "t"."e20" AS "e21"`, while the products below it that `*` carries unread are fewer than the three
+    // columns it would name; at three, it names the columns instead, dropping them. So the steps repeat every three,
+    // and the ten from depth 20 to 30 write what the ten from 30 to 40 do.
     const growth = andThen(filteredLengthOf(20), (twenty) => andThen(filteredLengthOf(30), (thirty) => map(filteredLengthOf(40), (forty) => ({ first: thirty - twenty, second: forty - thirty }))));
-    expect(map(growth, (steps) => ({ even: steps.first === steps.second, perStep: steps.first / 10 }))).toEqual(ok({ even: true, perStep: 112 }));
+    expect(map(growth, (steps) => ({ even: steps.first === steps.second, perStep: steps.first / 10 }))).toEqual(ok({ even: true, perStep: 72.1 }));
   });
 
   it('returns the rows the evaluator computes, for every pinned query and for the chains', async () => {
