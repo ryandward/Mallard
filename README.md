@@ -103,10 +103,8 @@ const closest = andThen(cells, (relation) =>
 ```sql
 SELECT "t"."celltype" AS "celltype", "count_star"() AS "cells",
        "avg"("t"."e6") AS "mean", "max"("t"."e6") AS "farthest"
-FROM (SELECT "t"."celltype" AS "celltype", "t"."umap_1" AS "umap_1", "t"."umap_2" AS "umap_2",
-             "t"."e2" * "t"."e2" + "t"."e4" * "t"."e4" AS "e6"
-      FROM (SELECT "t"."celltype" AS "celltype", "t"."umap_1" AS "umap_1", "t"."umap_2" AS "umap_2",
-                   "t"."umap_1" - $1 AS "e2", "t"."umap_2" - $2 AS "e4"
+FROM (SELECT "t"."celltype" AS "celltype", "t"."e2" * "t"."e2" + "t"."e4" * "t"."e4" AS "e6"
+      FROM (SELECT "t"."celltype" AS "celltype", "t"."umap_1" - $1 AS "e2", "t"."umap_2" - $2 AS "e4"
             FROM "main"."cite_seq" AS "t") AS "t") AS "t"
 GROUP BY "t"."celltype" ORDER BY "mean" ASC NULLS LAST LIMIT $3
 ```
@@ -114,9 +112,9 @@ GROUP BY "t"."celltype" ORDER BY "mean" ASC NULLS LAST LIMIT $3
 - Each value is computed once per row: `umap_1 - $1` as `e2`, `umap_2 - $2` as `e4`, and the squared distance
   as `e6`, which `avg` and `max` both read. Written out by hand, the query repeats each subtraction four times
   and the sum twice.
-- Each nested SELECT is there because the step above it reads a value computed below it twice. A hidden column
-  goes no further up than its last reader, and none reaches the output. (`umap_1` and `umap_2` ride along
-  unread: a SELECT under an operator carries every column of the relation, which is still to change.)
+- Each nested SELECT is there because the step above it reads a value computed below it twice, and each carries
+  a column only as far as its last reader: `umap_1` and `umap_2` stop at the subtractions that read them, and no
+  helper column reaches the output.
 - The values are parameters, never spliced into the text.
 - The query's type declares no effects. DuckDB 2.0's DOUBLE arithmetic, `avg` and `max` raise nothing, which
   Mallard knows from probing the engine, so `run` returns the rows or says how the result broke its contract.

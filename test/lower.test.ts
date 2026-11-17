@@ -121,7 +121,7 @@ const CASES: readonly Case[] = [
         return { d: multiply(shifted, shifted) };
       }),
     ),
-    sql: 'SELECT "t"."e1" * "t"."e1" AS "d" FROM (SELECT "t"."x" AS "x", "t"."x" + $1 AS "e1" FROM "main"."observations" AS "t") AS "t"',
+    sql: 'SELECT "t"."e1" * "t"."e1" AS "d" FROM (SELECT "t"."x" + $1 AS "e1" FROM "main"."observations" AS "t") AS "t"',
   },
   {
     name: 'an expression a filter reads twice is computed under it, and left out of its output',
@@ -141,7 +141,7 @@ const CASES: readonly Case[] = [
         return { a: next, b: multiply(next, one) };
       }),
     ),
-    sql: 'SELECT "t"."e1" AS "a", "t"."e1" * $1 AS "b" FROM (SELECT "t"."id" AS "id", "t"."id" + $1 AS "e1" FROM "main"."observations" AS "t") AS "t"',
+    sql: 'SELECT "t"."e1" AS "a", "t"."e1" * $1 AS "b" FROM (SELECT "t"."id" + $1 AS "e1" FROM "main"."observations" AS "t") AS "t"',
   },
   {
     name: 'an expression that can overflow stays at each read where every read of it is behind a COALESCE guard',
@@ -175,7 +175,7 @@ const CASES: readonly Case[] = [
         },
       ),
     ),
-    sql: 'SELECT "t"."region" AS "region", "t"."e2" AS "a", "t"."e2" * "t"."e2" AS "b" FROM (SELECT "t"."region" AS "region", "avg"("t"."x") AS "e1", "avg"("t"."x") + $1 AS "e2" FROM "main"."observations" AS "t" GROUP BY "t"."region") AS "t"',
+    sql: 'SELECT "t"."region" AS "region", "t"."e2" AS "a", "t"."e2" * "t"."e2" AS "b" FROM (SELECT "t"."region" AS "region", "avg"("t"."x") + $1 AS "e2" FROM "main"."observations" AS "t" GROUP BY "t"."region") AS "t"',
   },
   {
     name: 'a filter after the first rows reads them over a subquery',
@@ -266,11 +266,11 @@ describe('block fusion', () => {
 
   it('writes text that grows by the same amount for each step of an expression that reads the one before twice', () => {
     // Names from e20 to e39 have two digits each, so every step from depth 20 to 40 writes the same text: a SELECT
-    // of the one column of the relation the chain reads and one hidden column, `"t"."e20" + "t"."e20" AS "e21"`,
-    // over the one below. A hidden column is carried only up to the layer that reads it, so no layer carries the ones
-    // below it, and the two columns nothing reads are not read from the table at all.
+    // of one hidden column, `"t"."e20" + "t"."e20" AS "e21"`, over the one below. A column is carried only up to the
+    // layer that last reads it, so no layer carries the ones below it, nor the column the chain starts from, which
+    // only the first layer reads; and the two columns nothing reads are not read from the table at all.
     const growth = andThen(sharedLengthOf(20), (twenty) => andThen(sharedLengthOf(30), (thirty) => map(sharedLengthOf(40), (forty) => ({ first: thirty - twenty, second: forty - thirty }))));
-    expect(map(growth, (steps) => ({ even: steps.first === steps.second, perStep: steps.first / 10 }))).toEqual(ok({ even: true, perStep: 68 }));
+    expect(map(growth, (steps) => ({ even: steps.first === steps.second, perStep: steps.first / 10 }))).toEqual(ok({ even: true, perStep: 52 }));
   });
 
   it('writes text that grows by the same amount for each step of a chain that can overflow, read in a filter', () => {

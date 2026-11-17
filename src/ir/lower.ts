@@ -669,13 +669,74 @@ interface Leaf {
   readonly column: string;
 }
 
-/** How an operator's shared expressions are computed under it, and, over a grouping, the aggregates its items read. */
+/**
+ * How an operator's shared expressions are computed under it; over a grouping, the aggregates its items read; and
+ * the highest layer that reads each column of the block the layers are built over, which the column is carried up
+ * to and no further.
+ */
 interface Plan {
   readonly hoisted: readonly Planned[];
   readonly aggregates: readonly Leaf[];
+  readonly reads: ReadonlyMap<string, number>;
 }
 
-const UNSHARED: Plan = { hoisted: [], aggregates: [] };
+const UNSHARED: Plan = { hoisted: [], aggregates: [], reads: new Map() };
+
+/** Above every layer: where the operator itself reads a column. */
+const UNBOUNDED = Number.POSITIVE_INFINITY;
+
+/** A column of the block under the layers, and a layer that reads it. */
+interface ColumnRead {
+  readonly name: string;
+  readonly top: number;
+}
+
+/** The columns of the block under an operator that an atom names itself, rather than through a bound expression. */
+const columnsNamedBy = (atom: Atom): readonly string[] => {
+  switch (atom.atom) {
+    case 'column':
+    case 'key':
+      return [atom.name];
+    case 'param':
+    case 'expression':
+      return [];
+  }
+};
+
+/**
+ * The columns a reached binding names, each read in the layer that reads the binding: the layer it is computed in,
+ * where it is hoisted, or the highest that reads it, where it is written inline. An aggregate over a grouping names
+ * no column of the block under its items, since what it reads is evaluated on the rows below the grouping.
+ */
+const readsOfBinding = (binding: ExpressionBinding, context: Context, sharing: Sharing): readonly ColumnRead[] => {
+  const reach = reachIn(sharing.reaches, binding.name);
+  const top = isHoisted(reach) ? depthIn(sharing.depths, binding.name) + 1 : topIn(sharing.tops, binding.name);
+  return !isReached(reach) || (isAggregate(binding.operation) && !followsAggregates(context))
+    ? []
+    : atomsOfOperation(binding.operation)
+        .flatMap(columnsNamedBy)
+        .map((name): ColumnRead => ({ name, top }));
+};
+
+/**
+ * The highest layer that reads each column of the block an operator's layers are built over: unbounded where the
+ * operator reads it itself, or through an expression it writes inline; the layer a hoisted expression is computed
+ * in, where it reads it; and, for the column that holds an aggregate over a grouping, the highest layer that reads
+ * the aggregate.
+ */
+const columnTopsOf = (roots: readonly Root[], context: Context, sharing: Sharing, readers: Readers, aggregates: readonly Leaf[]): ReadonlyMap<string, number> =>
+  new Map(
+    Map.groupBy(
+      [
+        ...roots.flatMap((root) => columnsNamedBy(root.atom).map((name): ColumnRead => ({ name, top: UNBOUNDED }))),
+        ...readers.ordered.flatMap((binding) => readsOfBinding(binding, context, sharing)),
+        ...aggregates.map((leaf): ColumnRead => ({ name: leaf.column, top: topIn(sharing.tops, leaf.binding.name) })),
+      ],
+      (read) => read.name,
+    )
+      .entries()
+      .map(([name, reads]): readonly [string, number] => [name, reads.reduce((highest, read) => Math.max(highest, read.top), 0)]),
+  );
 
 /** A hidden column's name: its binding's, made longer than every name it could meet where one of them is the same. */
 const hiddenName = (name: ExpressionName, taken: ReadonlySet<string>, padding: string): string => (taken.has(name) ? `${name}${padding}` : name);
@@ -731,23 +792,27 @@ const sharedIn = (roots: readonly Root[], context: Context, readers: Readers): S
 /** An operator's plan for sharing: what it computes under itself, in which layer, in which hidden column, named apart from `taken`. */
 const planOf = (roots: readonly Root[], context: Context, taken: ReadonlySet<string>, lowering: Lowering): Result<Plan, LowerIssue> => {
   const readers = lowering.readers;
-  const { reaches, depths, tops } = sharedIn(roots, context, readers);
+  const sharing = sharedIn(roots, context, readers);
+  const { reaches, depths, tops } = sharing;
   const padding = '_'.repeat(1 + [...taken].reduce((longest, name) => Math.max(longest, name.length), 0));
   const conflicts = gather(readers.ordered.flatMap((binding) => conflictsOf(binding, reaches)));
   switch (conflicts.gathered) {
     case 'some':
       return { result: 'failed', issues: conflicts.items };
-    case 'none':
+    case 'none': {
+      const aggregates = readers.ordered.flatMap((binding): readonly Leaf[] =>
+        isAggregate(binding.operation) && isReached(reachIn(reaches, binding.name)) ? [{ binding, column: hiddenName(binding.name, taken, padding) }] : [],
+      );
       return ok({
         hoisted: readers.ordered.flatMap((binding): readonly Planned[] =>
           isHoisted(reachIn(reaches, binding.name))
             ? [{ binding, layer: depthIn(depths, binding.name) + 1, column: hiddenName(binding.name, taken, padding), top: topIn(tops, binding.name) }]
             : [],
         ),
-        aggregates: readers.ordered.flatMap((binding): readonly Leaf[] =>
-          isAggregate(binding.operation) && isReached(reachIn(reaches, binding.name)) ? [{ binding, column: hiddenName(binding.name, taken, padding) }] : [],
-        ),
+        aggregates,
+        reads: columnTopsOf(roots, context, sharing, readers, aggregates),
       });
+    }
   }
 };
 
@@ -1001,14 +1066,27 @@ interface Layered {
   readonly hoisted: ReadonlyMap<ExpressionName, string>;
 }
 
-/** Whether a column of the layer below is carried through this layer: every column of the relation, and a hidden column while a higher layer, or the operator, still reads it. */
+/** Whether a column of the layer below is carried through this layer: while a higher layer, or the operator, still reads it; a column nothing reads is not carried at all. */
 const carried = (name: string, layer: number, tops: ReadonlyMap<string, number>): boolean => {
   const seen = seenIn(tops, name);
   switch (seen.seen) {
     case 'no':
-      return true;
+      return false;
     case 'yes':
       return seen.binding > layer;
+  }
+};
+
+/** What an operator passes on of the block its shared expressions are computed over: every column, as a filter and an order do; or only what it reads, as a projection and a grouping do, whose own items replace the rest. */
+type Passes = 'every-column' | 'what-it-reads';
+
+/** The highest layer that reads each column of the block under the layers, the operator above them reading every column it passes on. */
+const baseTopsOf = (block: Block, plan: Plan, passes: Passes): ReadonlyMap<string, number> => {
+  switch (passes) {
+    case 'every-column':
+      return new Map([...plan.reads, ...itemsOf(block.items).map((item): readonly [string, number] => [item.name, UNBOUNDED])]);
+    case 'what-it-reads':
+      return plan.reads;
   }
 };
 
@@ -1046,10 +1124,10 @@ const layerOver = (below: Block, layer: Layer, tops: ReadonlyMap<string, number>
  * deepest shared expression it reads, so whatever a layer's members read through a hidden column lies in a layer
  * below theirs, and one map of every hidden column, made once, serves each layer.
  */
-const layered = (base: Layered, plan: Plan, resolveOf: (block: Block) => Resolve, lowering: Lowering, at: RelationName): Result<Layered, LowerIssue> => {
+const layered = (base: Layered, plan: Plan, passes: Passes, resolveOf: (block: Block) => Resolve, lowering: Lowering, at: RelationName): Result<Layered, LowerIssue> => {
   const hoisted = new Map([...base.hoisted, ...plan.hoisted.map((member): readonly [ExpressionName, string] => [member.binding.name, member.column])]);
   const reading: Lowering = { ...lowering, hoisted };
-  const tops = new Map(plan.hoisted.map((each): readonly [string, number] => [each.column, each.top]));
+  const tops = new Map([...baseTopsOf(base.block, plan, passes), ...plan.hoisted.map((each): readonly [string, number] => [each.column, each.top])]);
   return map(
     layersOf(plan).reduce<Result<Block, LowerIssue>>((built, layer) => andThen(built, (below) => layerOver(below, layer, tops, resolveOf, reading, at)), ok(base.block)),
     (block): Layered => ({ block, hoisted }),
@@ -1057,8 +1135,8 @@ const layered = (base: Layered, plan: Plan, resolveOf: (block: Block) => Resolve
 };
 
 /** An operator's shared expressions, computed in layers over its input, which it reads row by row. */
-const sharedUnder = (input: Block, roots: readonly Root[], lowering: Lowering, at: RelationName): Result<Layered, LowerIssue> =>
-  andThen(roots.length === 0 ? ok(UNSHARED) : planOf(roots, 'rows', new Set(input.named.keys()), lowering), (plan) => layered({ block: input, hoisted: new Map() }, plan, rowsResolve, lowering, at));
+const sharedUnder = (input: Block, roots: readonly Root[], passes: Passes, lowering: Lowering, at: RelationName): Result<Layered, LowerIssue> =>
+  andThen(roots.length === 0 ? ok(UNSHARED) : planOf(roots, 'rows', new Set(input.named.keys()), lowering), (plan) => layered({ block: input, hoisted: new Map() }, plan, passes, rowsResolve, lowering, at));
 
 /**
  * A clause's conjuncts with a predicate added, unless the clause already holds it and evaluating it again gives the
@@ -1100,7 +1178,7 @@ const repeatableAtom = (atom: Atom, lowering: Lowering): boolean => {
 
 /** A filter's predicate runs on every row of its input: earlier filters have already removed theirs, and its own conjuncts run in no order DuckDB promises. */
 const filtered = (input: Block, predicate: Atom, kept: ReadonlySet<string>, at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
-  andThen(sharedUnder(input, [everyRow(predicate)], lowering, at), (shared) => {
+  andThen(sharedUnder(input, [everyRow(predicate)], 'every-column', lowering, at), (shared) => {
     const reading: Lowering = { ...lowering, hoisted: shared.hoisted };
     return andThen(
       writtenOver(open(shared.block), (over) => map(atomWritten(predicate, rowsResolve(over), reading), (written) => ({ value: written.expression, written: [written] })), readsNone),
@@ -1113,6 +1191,7 @@ const projected = (input: Block, items: readonly NamedAtom[], at: RelationName, 
     sharedUnder(
       input,
       items.map((named) => everyRow(named.value)),
+      'what-it-reads',
       lowering,
       at,
     ),
@@ -1180,7 +1259,7 @@ const leavesOf = (keys: readonly NamedAtom[], groups: Plan, lowering: Lowering):
 /** A grouping's items as a projection over its keys and aggregates, which shares what they share like any other. */
 const projectedOverGroups = (leaves: Block, items: readonly NamedAtom[], groups: Plan, at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
   andThen(
-    layered({ block: leaves, hoisted: new Map(groups.aggregates.map((leaf): readonly [ExpressionName, string] => [leaf.binding.name, leaf.column])) }, groups, leafResolve, lowering, at),
+    layered({ block: leaves, hoisted: new Map(groups.aggregates.map((leaf): readonly [ExpressionName, string] => [leaf.binding.name, leaf.column])) }, groups, 'what-it-reads', leafResolve, lowering, at),
     (shared) => {
       const reading: Lowering = { ...lowering, hoisted: shared.hoisted };
       return andThen(
@@ -1215,7 +1294,7 @@ const grouped = (input: Block, keys: readonly NamedAtom[], items: readonly Named
       lowering,
     ),
     (groups) =>
-      andThen(sharedUnder(input, [...keys.map((key) => everyRow(key.value)), ...groups.aggregates.flatMap(argumentRoots)], lowering, at), (rows) => {
+      andThen(sharedUnder(input, [...keys.map((key) => everyRow(key.value)), ...groups.aggregates.flatMap(argumentRoots)], 'what-it-reads', lowering, at), (rows) => {
         const reading: Lowering = { ...lowering, hoisted: rows.hoisted };
         return groups.hoisted.length === 0
           ? groupedOver(
@@ -1274,7 +1353,7 @@ const limitOf = (count: Limit, lowering: Lowering): Result<Nullable<ParsedExpres
 
 /** ORDER BY and LIMIT, which close a block. */
 const closedBy = (input: Block, keys: readonly OrderAtom[], count: Limit, kept: ReadonlySet<string>, at: RelationName, lowering: Lowering): Result<Block, LowerIssue> =>
-  andThen(sharedUnder(input, keys.flatMap(orderRoots), lowering, at), (shared) => {
+  andThen(sharedUnder(input, keys.flatMap(orderRoots), 'every-column', lowering, at), (shared) => {
     const reading: Lowering = { ...lowering, hoisted: shared.hoisted };
     return andThen(writtenOver(open(shared.block), (over) => ordersAttempt(over, keys, reading), readsNone), ({ block, value }) =>
       andThen(limitOf(count, lowering), (limit) => restricted({ ...block, closing: { closed: 'yes', orders: value, limit } }, kept, at)),

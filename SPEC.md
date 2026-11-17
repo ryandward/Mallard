@@ -305,15 +305,18 @@ it reads below counts as read once.
 
 An expression an operator reads twice is computed once, as a hidden column of a SELECT under the operator, which
 the operator reads by name and leaves out of its output; an expression read twice by another shared expression
-is computed one SELECT further down, and a hidden column is carried up only as far as its last reader, so the
-text grows linearly however deep the sharing goes. Moving an expression under its readers evaluates it on every
-row, so it moves only where that changes nothing: where it cannot fail, or where one of its reads already runs on
-every row. A read behind a COALESCE operand after the first runs only where the operands before it are NULL; an
-expression that can fail and is read only there stays at each read, and a volatile one read there is an issue
-(`shared-across-guard`). A filter guards nothing: what an earlier filter rejected is gone from the SELECT a
-shared expression is computed in, and DuckDB runs the conjuncts of one filter in no order it promises. A
-grouping whose items share an expression of its keys and aggregates becomes a SELECT of those keys and
-aggregates, with a projection above it that shares the expression like any other.
+is computed one SELECT further down, and every column, hidden or of the relation, is carried up only as far as
+its last reader, so the text grows linearly however deep the sharing goes. A filter and an order pass every
+column of their input on, and so read each up to themselves; a projection and a grouping read only what their own
+items read, and a column only a shared expression reads stops at the SELECT that computes it. Moving an
+expression under its readers evaluates it on every row, so it moves only where that changes nothing: where it
+cannot fail, or where one of its reads already runs on every row. A read behind a COALESCE operand after the
+first runs only where the operands before it are NULL; an expression that can fail and is read only there stays
+at each read, and a volatile one read there is an issue (`shared-across-guard`). A filter guards nothing: what an
+earlier filter rejected is gone from the SELECT a shared expression is computed in, and DuckDB runs the
+conjuncts of one filter in no order it promises. A grouping whose items share an expression of its keys and
+aggregates becomes a SELECT of those keys and aggregates, with a projection above it that shares the expression
+like any other.
 
 The `test/scale/` suite holds each pass to the standing rule of section 2. It runs one file at a time, after the
 unit suite, so that nothing else shares the machine while it times. A size is timed in batches of runs that take

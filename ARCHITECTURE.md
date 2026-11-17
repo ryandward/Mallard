@@ -260,7 +260,10 @@ section 5 after it.
 6. **Expression sharing.** A non-trivial expression read twice is hoisted into the projection of a block below
    its readers, as a hidden column they read by name and their output leaves out; one read twice by another
    hoisted expression goes one block further down, and a hidden column is carried up only as far as its last
-   reader, so the text stays linear however deep the sharing goes. Hoisting evaluates the expression on every
+   reader, so the text stays linear however deep the sharing goes. (Amended in Step 3. A column of the relation
+   is carried the same way: a projection's or a grouping's blocks carry it only as far as the block that last
+   reads it, while a filter and an order, which pass every column on, carry each up to themselves. Before, every
+   column of the relation rode up through every block.) Hoisting evaluates the expression on every
    row, and one guarded by a CASE branch or by a later `coalesce` argument must not run where its guard fails. So
    a pure expression is hoisted when it is total (no probed effects), or when one of its reads already runs on
    every row, which evaluates it there anyway; one that can fail and is read only behind guards stays at each
